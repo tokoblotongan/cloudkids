@@ -60,6 +60,7 @@ export function useFaceTracker(
     const startWorker = () => {
       if (workerRef.current) return;
       try {
+        console.log('[CloudKids FaceTracker] Menjalankan vision worker...');
         const worker = new Worker(
           new URL('../engine/vision.worker.ts', import.meta.url),
           { type: 'module' }
@@ -70,10 +71,12 @@ export function useFaceTracker(
           const msg = ev.data;
           if (!msg || typeof msg !== 'object') return;
           if (msg.type === 'ready') {
+            console.log('[CloudKids FaceTracker] Vision worker siap digunakan.');
             if (!cancelled) setIsWorkerReady(true);
             return;
           }
           if (msg.type === 'error') {
+            console.error('[CloudKids FaceTracker] Error dari vision worker:', msg.message);
             if (!cancelled) setIsWorkerReady(false);
             return;
           }
@@ -95,11 +98,16 @@ export function useFaceTracker(
           }
         };
 
-        worker.onerror = () => {
+        worker.onerror = (err) => {
+          console.error('[CloudKids FaceTracker] Worker crash/onerror:', err.message || err);
           busyRef.current = false;
           if (!cancelled) setIsWorkerReady(false);
         };
-      } catch {
+      } catch (err) {
+        console.error(
+          '[CloudKids FaceTracker] Gagal membuat vision worker:',
+          err instanceof Error ? err.message : String(err)
+        );
         if (!cancelled) setIsWorkerReady(false);
       }
     };

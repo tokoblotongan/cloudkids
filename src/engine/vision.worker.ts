@@ -2,7 +2,8 @@
 import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 import type { FaceAnchor } from '../types/game';
 
-const WASM_VERSION = '0.10.14';
+/** Harus cocok dengan versi @mediapipe/tasks-vision di package.json (1.5.0). */
+const WASM_VERSION = '1.5.0';
 const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${WASM_VERSION}/wasm`;
 const FACE_MODEL =
   'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
@@ -33,31 +34,54 @@ type WorkerToMain = VisionResultMessage | VisionErrorMessage | VisionReadyMessag
 
 let landmarker: FaceLandmarker | null = null;
 let lastTs = 0;
+let loggedFirstFace = false;
+
+function post(msg: WorkerToMain): void {
+  (self as unknown as DedicatedWorkerGlobalScope).postMessage(msg);
+}
 
 async function init(): Promise<void> {
   try {
-    const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+    console.log(
+      `[CloudKids Vision] Memuat WASM MediaPipe v${WASM_VERSION} (module) dari ${WASM_URL}`
+    );
+    // useModule = true WAJIB untuk Web Worker { type: 'module' } agar tidak memanggil importScripts()
+    const fileset = await FilesetResolver.forVisionTasks(WASM_URL, true);
+    console.log('[CloudKids Vision] WASM berhasil dimuat. Memuat model FaceLandmarker...');
+
+    const commonOptions = {
+      runningMode: 'VIDEO' as const,
+      numFaces: 1,
+      minFaceDetectionConfidence: 0.3,
+      minFacePresenceConfidence: 0.3,
+      minTrackingConfidence: 0.3,
+    };
+
     let lm: FaceLandmarker;
     try {
       lm = await FaceLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'GPU' },
-        runningMode: 'VIDEO',
-        numFaces: 1,
+        ...commonOptions,
       });
-    } catch {
+      console.log('[CloudKids Vision] FaceLandmarker siap (delegate: GPU).');
+    } catch (gpuErr) {
+      console.warn(
+        '[CloudKids Vision] Delegate GPU gagal, beralih ke CPU:',
+        gpuErr instanceof Error ? gpuErr.message : String(gpuErr)
+      );
       lm = await FaceLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'CPU' },
-        runningMode: 'VIDEO',
-        numFaces: 1,
+        ...commonOptions,
       });
+      console.log('[CloudKids Vision] FaceLandmarker siap (delegate: CPU).');
     }
+
     landmarker = lm;
-    const ready: VisionReadyMessage = { type: 'ready' };
-    (self as unknown as DedicatedWorkerGlobalScope).postMessage(ready);
+    post({ type: 'ready' });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const out: VisionErrorMessage = { type: 'error', message: msg };
-    (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+    console.error('[CloudKids Vision] Gagal memuat FaceLandmarker:', msg, err);
+    post({ type: 'error', message: msg });
   }
 }
 
@@ -92,6 +116,16 @@ function computeAnchor(
     const faceH = Math.hypot(bottom.x - top.x, bottom.y - top.y);
     scale = Math.max(0.15, Math.min(1, faceH * 2.2));
   }
+
+  if (!loggedFirstFace) {
+    loggedFirstFace = true;
+    console.log('[CloudKids Vision] Wajah pertama terdeteksi!', {
+      x: Number(mouthX.toFixed(2)),
+      y: Number(mouthY.toFixed(2)),
+      scale: Number(scale.toFixed(2)),
+    });
+  }
+
   return {
     x: Math.max(0, Math.min(1, mouthX)),
     y: Math.max(0, Math.min(1, mouthY)),
@@ -102,8 +136,8 @@ function computeAnchor(
 
 init().catch((err) => {
   const msg = err instanceof Error ? err.message : String(err);
-  const out: VisionErrorMessage = { type: 'error', message: msg };
-  (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+  console.error('[CloudKids Vision] Error inisialisasi tak terduga:', msg, err);
+  post({ type: 'error', message: msg });
 });
 
 self.onmessage = (ev: MessageEvent<MainToWorker>) => {
@@ -114,24 +148,25 @@ self.onmessage = (ev: MessageEvent<MainToWorker>) => {
   const { bitmap, ts } = msg;
   try {
     if (!landmarker) {
-      const out: VisionResultMessage = {
+      post({
         type: 'result',
         ts,
         anchor: { x: 0.5, y: 0.5, scale: 0.5, detected: false },
-      };
-      (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+      });
       return;
     }
     const anchor = computeAnchor(landmarker, bitmap, ts);
-    const out: VisionResultMessage = { type: 'result', ts, anchor };
-    (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
-  } catch {
-    const out: VisionResultMessage = {
+    post({ type: 'result', ts, anchor });
+  } catch (err) {
+    console.warn(
+      '[CloudKids Vision] Error memproses frame:',
+      err instanceof Error ? err.message : String(err)
+    );
+    post({
       type: 'result',
       ts,
       anchor: { x: 0.5, y: 0.5, scale: 0.5, detected: false },
-    };
-    (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+    });
   } finally {
     try {
       bitmap.close();

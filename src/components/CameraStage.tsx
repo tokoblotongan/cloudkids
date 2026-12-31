@@ -403,6 +403,24 @@ export default function CameraStage({
         className="absolute inset-0 h-full w-full pointer-events-none"
       />
 
+      {/* Indikator debug kecil pelacakan wajah di pojok kiri atas */}
+      {status === 'ready' && (
+        <div
+          className="pointer-events-none absolute left-3 top-3 z-30 flex items-center gap-1.5 rounded-full bg-slate-900/35 px-2 py-1 backdrop-blur-sm"
+          title={anchor.detected ? 'Wajah terdeteksi' : 'Mencari wajah...'}
+          aria-label={anchor.detected ? 'Wajah terdeteksi' : 'Mencari wajah'}
+        >
+          <span
+            className={
+              'h-2.5 w-2.5 rounded-full transition-colors duration-200 ' +
+              (anchor.detected
+                ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]'
+                : 'animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]')
+            }
+          />
+        </div>
+      )}
+
       {status === 'requesting' && (
         <div className="absolute inset-0 flex items-center justify-center bg-slate-900/70 text-white text-center px-6">
           <div>
