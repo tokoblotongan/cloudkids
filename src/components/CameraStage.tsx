@@ -8,15 +8,117 @@ export interface CameraStageProps {
   activeLesson: LessonItem | null;
   replayTrigger: number;
   isSpeaking: boolean;
+  volume: number;
   onWaveDissolve?: () => void;
 }
 
 type CameraStatus = 'idle' | 'requesting' | 'ready' | 'denied' | 'error';
 
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function getAudioContextCtor(): typeof AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext ||
+    null
+  );
+}
+
+/** Efek suara pop/boing lembut saat huruf muncul. */
+function playPopSfx(ctx: AudioContext | null): void {
+  if (!ctx) return;
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(320, now);
+    osc.frequency.exponentialRampToValueAtTime(640, now + 0.085);
+    osc.frequency.exponentialRampToValueAtTime(520, now + 0.14);
+
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.09, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.17);
+  } catch {
+    // abaikan jika audio diblokir browser
+  }
+}
+
+/** Efek suara whoosh/sparkle lembut saat huruf dikibas & larut. */
+function playSparkleWhooshSfx(ctx: AudioContext | null): void {
+  if (!ctx) return;
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+    const now = ctx.currentTime;
+
+    // 1. Whoosh lembut dari white noise berfilter
+    const dur = 0.28;
+    const bufLen = Math.floor(ctx.sampleRate * dur);
+    const buffer = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufLen; i++) {
+      data[i] = (Math.random() * 2 - 1) * (1 - i / bufLen);
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = buffer;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(550, now);
+    filter.frequency.exponentialRampToValueAtTime(2200, now + dur);
+    filter.Q.value = 1.6;
+
+    const nGain = ctx.createGain();
+    nGain.gain.setValueAtTime(0.001, now);
+    nGain.gain.linearRampToValueAtTime(0.07, now + 0.04);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(ctx.destination);
+    noise.start(now);
+    noise.stop(now + dur + 0.02);
+
+    // 2. Nada sparkle lembut menaik
+    const notes = [880, 1175, 1568];
+    notes.forEach((freq, idx) => {
+      const t0 = now + idx * 0.055;
+      const osc = ctx.createOscillator();
+      const g = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, t0);
+      g.gain.setValueAtTime(0.001, t0);
+      g.gain.linearRampToValueAtTime(0.045, t0 + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.2);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t0);
+      osc.stop(t0 + 0.22);
+    });
+  } catch {
+    // abaikan jika audio diblokir browser
+  }
+}
+
 export default function CameraStage({
   activeLesson,
   replayTrigger,
   isSpeaking,
+  volume,
   onWaveDissolve,
 }: CameraStageProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -25,9 +127,10 @@ export default function CameraStage({
 
   const engineRef = useRef<CloudParticleEngine | null>(null);
   const detectorRef = useRef<WaveMotionDetector | null>(null);
+  const sfxCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
-  const lastTsRef = useRef<number | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+
   const anchorRef = useRef<FaceAnchor>({
     x: 0.5,
     y: 0.45,
@@ -36,6 +139,8 @@ export default function CameraStage({
   });
   const isSpeakingRef = useRef(isSpeaking);
   isSpeakingRef.current = isSpeaking;
+  const volumeRef = useRef(volume);
+  volumeRef.current = volume;
   const onWaveRef = useRef(onWaveDissolve);
   onWaveRef.current = onWaveDissolve;
 
@@ -47,7 +152,19 @@ export default function CameraStage({
   anchorRef.current = anchor;
   void isWorkerReady;
 
-  // Init engine & detector sekali
+  const getSfxCtx = (): AudioContext | null => {
+    if (sfxCtxRef.current) return sfxCtxRef.current;
+    const Ctor = getAudioContextCtor();
+    if (!Ctor) return null;
+    try {
+      sfxCtxRef.current = new Ctor();
+    } catch {
+      sfxCtxRef.current = null;
+    }
+    return sfxCtxRef.current;
+  };
+
+  // Init engine & detector sekali, bersihkan audio ctx saat unmount
   useEffect(() => {
     try {
       engineRef.current = new CloudParticleEngine();
@@ -62,6 +179,14 @@ export default function CameraStage({
     return () => {
       engineRef.current = null;
       detectorRef.current = null;
+      if (sfxCtxRef.current) {
+        try {
+          void sfxCtxRef.current.close();
+        } catch {
+          // abaikan
+        }
+        sfxCtxRef.current = null;
+      }
     };
   }, []);
 
@@ -155,15 +280,17 @@ export default function CameraStage({
     if (!changedLesson && !changedReplay) return;
     lastLessonIdRef.current = activeLesson.id;
     lastReplayRef.current = replayTrigger;
+
     const canvas = canvasRef.current;
     const w = canvas?.width ?? 640;
     const h = canvas?.height ?? 480;
     engine.setTargetText(activeLesson.label, activeLesson.color, w, h);
+    playPopSfx(getSfxCtx());
   }, [activeLesson, replayTrigger]);
 
   // Loop rAF
   useEffect(() => {
-    const loop = (now: number) => {
+    const loop = () => {
       const canvas = canvasRef.current;
       const container = containerRef.current;
       const video = videoRef.current;
@@ -187,21 +314,28 @@ export default function CameraStage({
         return;
       }
 
-      const prev = lastTsRef.current;
-      lastTsRef.current = now;
-      const dt = prev !== null ? Math.min(0.05, (now - prev) / 1000) : 0;
-      void dt;
-
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       const engine = engineRef.current;
       const detector = detectorRef.current;
       const anchorNow = anchorRef.current;
-      // Mirror sumbu X anchor agar posisi huruf selaras dengan video selfie yang di-mirror,
-      // sementara canvas sendiri tidak di-mirror sehingga bentuk huruf/angka tidak terbalik.
-      const displayAnchor: FaceAnchor = anchorNow.detected
-        ? { ...anchorNow, x: 1 - anchorNow.x }
-        : anchorNow;
+
+      // Mirror sumbu X anchor agar selaras dengan video selfie yang di-mirror,
+      // lalu geser ke samping atas bahu/kepala agar tengah wajah anak tetap terlihat jelas.
+      let displayX = 0.68;
+      let displayY = 0.34;
+      if (anchorNow.detected) {
+        const mirroredX = 1 - anchorNow.x;
+        displayX = clamp(mirroredX + 0.18, 0.2, 0.8);
+        displayY = Math.max(0.2, anchorNow.y - 0.18);
+      }
+
+      const displayAnchor: FaceAnchor = {
+        x: displayX,
+        y: displayY,
+        scale: anchorNow.scale,
+        detected: anchorNow.detected,
+      };
 
       if (engine) {
         engine.updateAndDraw(
@@ -209,7 +343,8 @@ export default function CameraStage({
           canvas.width,
           canvas.height,
           displayAnchor,
-          isSpeakingRef.current
+          isSpeakingRef.current,
+          volumeRef.current
         );
 
         if (
@@ -218,15 +353,21 @@ export default function CameraStage({
           status === 'ready' &&
           engine.getPhase() === 'holding'
         ) {
+          // ROI pada video mentah (unmirrored) diselaraskan dengan posisi baru huruf di samping atas bahu
+          const roiW = 0.38;
+          const roiH = 0.34;
+          const rawCenterX = 1 - displayX;
+          const rawCenterY = displayY;
           const roi: RoiBox = {
-            x: Math.max(0, anchorNow.x - 0.225),
-            y: Math.max(0, anchorNow.y - 0.175),
-            w: 0.45,
-            h: 0.35,
+            x: clamp(rawCenterX - roiW / 2, 0, 1 - roiW),
+            y: clamp(rawCenterY - roiH / 2, 0, 1 - roiH),
+            w: roiW,
+            h: roiH,
           };
           const wave = detector.detectWave(video, roi);
           if (wave) {
             engine.dissolve(1);
+            playSparkleWhooshSfx(getSfxCtx());
             onWaveRef.current?.();
           }
         }
@@ -241,7 +382,6 @@ export default function CameraStage({
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      lastTsRef.current = null;
     };
   }, [status]);
 

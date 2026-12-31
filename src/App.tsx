@@ -15,7 +15,7 @@ export default function App() {
   const [replayTrigger, setReplayTrigger] = useState<number>(0);
   const [waveFeedback, setWaveFeedback] = useState<boolean>(false);
 
-  const { isSpeaking, micStatus } = useVoiceMeter(true);
+  const { volume, isSpeaking, micStatus } = useVoiceMeter(true);
 
   const feedbackTimerRef = useRef<number | null>(null);
 
@@ -64,6 +64,7 @@ export default function App() {
         activeLesson={activeLesson}
         replayTrigger={replayTrigger}
         isSpeaking={isSpeaking}
+        volume={volume}
         onWaveDissolve={handleWaveDissolve}
       />
 
