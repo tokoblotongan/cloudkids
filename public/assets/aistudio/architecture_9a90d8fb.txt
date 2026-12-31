@@ -1,0 +1,111 @@
+
+```markdown
+# CloudKids — Game AR Belajar Huruf & Angka Anak (v2.0)
+
+## 1. Ringkasan Proyek
+
+**CloudKids** adalah aplikasi web/PWA berbasis kamera AR (*Augmented Reality*) yang membantu anak-anak menghafal **Huruf (A–Z)** dan **Angka (0–9)** dengan cara yang menyenangkan melalui interaksi visual partikel awan/udara dan gerakan motorik tangan.
+
+Proyek ini terpisah dari repositori `breath_ar` / `happysmoke` agar desain UI ramah anak serta kepatuhan kebijakan keluarga (*Google Play Families Policy*) tetap bersih dan fokus.
+
+---
+
+## 2. Konsep Inti & Alur Permainan (*Core Loop*)
+
+1. **Tekan Huruf / Angka:** Anak memilih tombol besar **Huruf (A–Z)** atau **Angka (0–9)** di layar.
+2. **Awan Berkumpul + Audio:** Di depan wajah anak (kamera *selfie*), partikel udara/awan lembut menyedot dan berkumpul membentuk huruf/angka target sambil memutar audio pelafalan yang benar (misal: *"A!"* atau *"Satu!"*).
+3. **Ucapkan (Tanpa Tekanan):** Anak menirukan pelafalan. Salah atau benar tidak masalah. Jika mikrofon mendeteksi suara/tiupan anak, huruf awan **berkilau dan berdenyut lembut** sebagai umpan balik positif.
+4. **Kibas Tangan (Hapus / Larutkan):** Anak mengibas-ibaskan tangan di area huruf tersebut → huruf awan **larut dan terbang bebas menjadi debu/bintang di udara**.
+5. **Ulangi Sesuka Hati:** Tersedia tombol **Ulangi Suara** (ikon speaker besar) atau tekan ulang tombol huruf/angka kapan saja.
+
+---
+
+## 3. Tech Stack (100% Client-Side & Ringan)
+
+* **Framework:** React 19, Vite, TypeScript
+* **Styling:** CSS / Tailwind CSS
+* **Pelacak Wajah (Anchor):** `@mediapipe/tasks-vision` (`FaceLandmarker` dijalankan di dalam *Web Worker* hanya untuk jangkar posisi wajah/mulut)
+* **Deteksi Kibasan Tangan:** *Frame Differencing* ringan di HTML5 Canvas offscreen (bukan `HandLandmarker`, agar tetap mulus di HP Android *low-spec*)
+* **Audio Input:** Web Audio API (`AnalyserNode` untuk deteksi suara/tiupan anak, opsional / *graceful fallback* jika izin mic ditolak)
+* **Audio Output:** File `.mp3` lokal di `public/audio/` dengan *fallback* Web Speech API (`speechSynthesis`, locale `id-ID`)
+* **Animasi Partikel:** HTML5 Canvas 2D (60fps, ringan untuk perangkat spesifikasi rendah)
+* **Deployment:** GitHub → Vercel / Cloudflare Pages (PWA)
+
+---
+
+## 4. Struktur Folder Modular
+
+```text
+cloudkids/
+├── public/
+│   ├── audio/                  # File suara pelafalan (a.mp3..z.mp3, 0.mp3..9.mp3)
+│   └── icons/                  # Ikon PWA
+├── src/
+│   ├── types/
+│   │   └── game.ts             # Tipe data: LessonCategory, LessonItem, FaceAnchor, CloudPhase, Particle
+│   ├── data/
+│   │   └── lessons.ts          # Daftar lengkap Huruf (A–Z) dan Angka (0–9) + warna & teks pelafalan
+│   ├── engine/
+│   │   ├── vision.worker.ts    # Web Worker khusus MediaPipe FaceLandmarker (1 wajah, anchor tengah mulut)
+│   │   ├── cloudParticles.ts   # Mesin partikel awan (forming -> holding -> dissolving) di Canvas 2D
+│   │   └── motionDetector.ts   # Detektor kibasan tangan ringan berbasis frame-differencing
+│   ├── hooks/
+│   │   ├── useFaceTracker.ts   # Menghubungkan kamera depan + Web Worker MediaPipe
+│   │   └── useVoiceMeter.ts    # Deteksi volume suara anak (opsional, tidak memblokir game jika ditolak)
+│   ├── components/
+│   │   ├── CameraStage.tsx     # Gabungan <video> + <canvas> AR full-screen + loop deteksi kibasan
+│   │   ├── LessonBar.tsx       # Panel tombol besar Huruf (A–Z) / Angka (0–9) yang mudah digeser
+│   │   └── AudioControls.tsx   # Tombol Ulangi Suara & toggle kategori (Huruf / Angka)
+│   ├── utils/
+│   │   └── audioPlayer.ts      # Pemutar audio lokal + fallback Web Speech API (id-ID)
+│   ├── App.tsx                 # Pengatur state utama (huruf aktif, fase awan, suara)
+│   ├── main.tsx
+│   └── index.css
+├── package.json
+├── tsconfig.json
+└── vite.config.ts
+```
+
+---
+
+## 5. Alur Data & Logika Deteksi (*Data Flow*)
+
+### A. Jangkar Wajah (`vision.worker.ts` → `useFaceTracker.ts`)
+* Mengambil *landmark* bibir atas (`13`) dan bibir bawah (`14`) dari MediaPipe `FaceLandmarker` (`numFaces: 1`, `runningMode: 'VIDEO'`).
+* Menghitung `FaceAnchor { x, y, scale, detected }` agar huruf awan selalu muncul tepat di depan wajah anak.
+* Tidak menggunakan `mouthWidth` atau perhitungan bentuk bibir O/U vs I/E.
+
+### B. Deteksi Kibasan Tangan (`motionDetector.ts`)
+* Menggunakan offscreen canvas sangat kecil (`64x48` piksel) untuk membandingkan perubahan intensitas piksel antar frame video hanya di area sekitar huruf (*Region of Interest* / ROI).
+* Jika rata-rata perubahan piksel melewati *threshold* (tangan anak mengibas di depan huruf) → memicu `cloudEngine.dissolve()` sehingga huruf larut dan terbang ke udara.
+
+### C. Deteksi Suara (`useVoiceMeter.ts`)
+* Menggunakan `AnalyserNode` untuk menghasilkan `volume` (`0.0`–`1.0`) dan `isSpeaking`.
+* Sifatnya **penghias positif**: saat `isSpeaking === true`, huruf awan berkilau/berdenyut. Jika mikrofon tidak diizinkan atau anak bermain di tempat ramai, huruf tetap bisa dimunculkan dan dikibas tanpa gangguan.
+
+### D. Mesin Partikel Awan (`cloudParticles.ts`)
+* 4 fase state (`CloudPhase`):
+  * `idle` — layar bersih.
+  * `forming` — partikel udara menyedot dan berkumpul membentuk huruf/angka dari offscreen text rendering.
+  * `holding` — huruf melayang lembut di depan wajah anak (berkilau saat `isSpeaking`).
+  * `dissolving` — huruf meledak lembut/larut terbawa angin ke atas dan samping saat tangan mengibas.
+
+---
+
+## 6. Batasan & Kepatuhan
+
+* **Privasi 100% Lokal:** Video kamera dan audio mikrofon diproses langsung di perangkat pengguna; tidak pernah diunggah ke server mana pun.
+* **Tanpa Klaim Medis:** Diposisikan sebagai *game edukasi mengenal huruf dan angka* yang menyenangkan.
+* **Ramah Keluarga:** Bebas iklan yang tidak pantas, tanpa penilaian gagal/salah, dan bebas elemen tembakau/rokok.
+
+---
+
+## 7. Urutan Pengerjaan MVP
+
+1. **Tahap 1 (Core Types, Data & Engine):** `src/types/game.ts`, `src/data/lessons.ts`, `src/engine/vision.worker.ts`, `src/engine/cloudParticles.ts`, `src/engine/motionDetector.ts`.
+2. **Tahap 2 (Hooks, Audio & Camera Stage):** `src/hooks/useFaceTracker.ts`, `src/hooks/useVoiceMeter.ts`, `src/utils/audioPlayer.ts`, `src/components/CameraStage.tsx`.
+3. **Tahap 3 (UI Kontrol & Perakitan):** `src/components/LessonBar.tsx`, `src/components/AudioControls.tsx`, `src/App.tsx`.
+```
+
+---
+

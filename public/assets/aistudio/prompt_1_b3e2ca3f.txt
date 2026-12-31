@@ -1,0 +1,633 @@
+
+
+=== src/types/game.ts ===
+
+```ts
+export type LessonCategory = 'huruf' | 'angka';
+
+export interface LessonItem {
+  id: string;
+  label: string;
+  category: LessonCategory;
+  speechText: string;
+  color: string;
+}
+
+/** Titik anchor wajah, dinormalisasi 0..1 terhadap ukuran video. */
+export interface FaceAnchor {
+  x: number;
+  y: number;
+  scale: number;
+  detected: boolean;
+}
+
+export type CloudPhase = 'idle' | 'forming' | 'holding' | 'dissolving';
+
+export interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  targetX: number;
+  targetY: number;
+  size: number;
+  alpha: number;
+  color: string;
+}
+
+/** Kotak ROI ternormalisasi 0..1 untuk deteksi kibasan tangan. */
+export interface RoiBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+```
+
+---
+
+=== src/data/lessons.ts ===
+
+```ts
+import type { LessonItem } from '../types/game';
+
+/** Palet pastel/cerah ramah anak untuk huruf A–Z. */
+const LETTER_COLORS: string[] = [
+  '#FF6B6B', '#FFA94D', '#FFD43B', '#69DB7C', '#38D9A9',
+  '#4DABF7', '#748FFC', '#B197FC', '#F783AC', '#FF8E53',
+  '#FFC078', '#8CE99A', '#66D9E8', '#91A7FF', '#DA77F2',
+  '#F06595', '#FFA8A8', '#FFC9C9', '#A9E34B', '#63E6BE',
+  '#74C0FC', '#A5D8FF', '#D0BFFF', '#FFDE5B', '#FFA94D', '#FFD8A8',
+];
+
+/** Palet angka 0–9. */
+const NUMBER_COLORS: string[] = [
+  '#4DABF7', '#FF6B6B', '#69DB7C', '#FFD43B', '#B197FC',
+  '#FFA94D', '#38D9A9', '#F783AC', '#748FFC', '#8CE99A',
+];
+
+const LETTERS: string[] = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
+
+const LETTER_SPEECH: string[] = LETTERS.map((c) => c);
+
+const NUMBER_SPEECH: string[] = [
+  'Nol', 'Satu', 'Dua', 'Tiga', 'Empat',
+  'Lima', 'Enam', 'Tujuh', 'Delapan', 'Sembilan',
+];
+
+const letterItems: LessonItem[] = LETTERS.map((ch, i) => ({
+  id: `huruf-${ch}`,
+  label: ch,
+  category: 'huruf',
+  speechText: LETTER_SPEECH[i],
+  color: LETTER_COLORS[i % LETTER_COLORS.length],
+}));
+
+const numberItems: LessonItem[] = NUMBER_SPEECH.map((speech, n) => ({
+  id: `angka-${n}`,
+  label: String(n),
+  category: 'angka',
+  speechText: speech,
+  color: NUMBER_COLORS[n % NUMBER_COLORS.length],
+}));
+
+export const LESSONS: LessonItem[] = [...letterItems, ...numberItems];
+```
+
+---
+
+=== src/engine/vision.worker.ts ===
+
+```ts
+/// <reference lib="webworker" />
+import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
+import type { FaceAnchor } from '../types/game';
+
+const WASM_VERSION = '0.10.14';
+const WASM_URL = `https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@${WASM_VERSION}/wasm`;
+const FACE_MODEL =
+  'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+
+export interface VisionFrameMessage {
+  type: 'frame';
+  bitmap: ImageBitmap;
+  ts: number;
+}
+
+export interface VisionResultMessage {
+  type: 'result';
+  ts: number;
+  anchor: FaceAnchor;
+}
+
+export interface VisionErrorMessage {
+  type: 'error';
+  message: string;
+}
+
+export interface VisionReadyMessage {
+  type: 'ready';
+}
+
+type MainToWorker = VisionFrameMessage;
+type WorkerToMain = VisionResultMessage | VisionErrorMessage | VisionReadyMessage;
+
+let landmarker: FaceLandmarker | null = null;
+let lastTs = 0;
+
+async function init(): Promise<void> {
+  try {
+    const fileset = await FilesetResolver.forVisionTasks(WASM_URL);
+    let lm: FaceLandmarker;
+    try {
+      lm = await FaceLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numFaces: 1,
+      });
+    } catch {
+      lm = await FaceLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'CPU' },
+        runningMode: 'VIDEO',
+        numFaces: 1,
+      });
+    }
+    landmarker = lm;
+    const ready: VisionReadyMessage = { type: 'ready' };
+    (self as unknown as DedicatedWorkerGlobalScope).postMessage(ready);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const out: VisionErrorMessage = { type: 'error', message: msg };
+    (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+  }
+}
+
+function computeAnchor(
+  lm: FaceLandmarker,
+  bitmap: ImageBitmap,
+  ts: number
+): FaceAnchor {
+  let tsUse = ts;
+  if (tsUse <= lastTs) tsUse = lastTs + 1;
+  lastTs = tsUse;
+
+  const res = lm.detectForVideo(bitmap, tsUse);
+  const faces = res.faceLandmarks;
+  if (!faces || faces.length === 0) {
+    return { x: 0.5, y: 0.5, scale: 0.5, detected: false };
+  }
+  const fm = faces[0];
+  // 13 = bibir atas, 14 = bibir bawah
+  const upper = fm[13];
+  const lower = fm[14];
+  if (!upper || !lower) {
+    return { x: 0.5, y: 0.5, scale: 0.5, detected: false };
+  }
+  const mouthX = (upper.x + lower.x) / 2;
+  const mouthY = (upper.y + lower.y) / 2;
+  // scale dari tinggi wajah (10 -> 152) agar ukuran huruf proporsional.
+  const top = fm[10];
+  const bottom = fm[152];
+  let scale = 0.5;
+  if (top && bottom) {
+    const faceH = Math.hypot(bottom.x - top.x, bottom.y - top.y);
+    scale = Math.max(0.15, Math.min(1, faceH * 2.2));
+  }
+  return {
+    x: Math.max(0, Math.min(1, mouthX)),
+    y: Math.max(0, Math.min(1, mouthY)),
+    scale,
+    detected: true,
+  };
+}
+
+init().catch((err) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  const out: VisionErrorMessage = { type: 'error', message: msg };
+  (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+});
+
+self.onmessage = (ev: MessageEvent<MainToWorker>) => {
+  const msg = ev.data;
+  if (msg.type !== 'frame') {
+    return;
+  }
+  const { bitmap, ts } = msg;
+  try {
+    if (!landmarker) {
+      const out: VisionResultMessage = {
+        type: 'result',
+        ts,
+        anchor: { x: 0.5, y: 0.5, scale: 0.5, detected: false },
+      };
+      (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+      return;
+    }
+    const anchor = computeAnchor(landmarker, bitmap, ts);
+    const out: VisionResultMessage = { type: 'result', ts, anchor };
+    (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+  } catch {
+    const out: VisionResultMessage = {
+      type: 'result',
+      ts,
+      anchor: { x: 0.5, y: 0.5, scale: 0.5, detected: false },
+    };
+    (self as unknown as DedicatedWorkerGlobalScope).postMessage(out);
+  } finally {
+    try {
+      bitmap.close();
+    } catch {
+      // abaikan
+    }
+  }
+};
+```
+
+---
+
+=== src/engine/cloudParticles.ts ===
+
+```ts
+import type { CloudPhase, FaceAnchor, Particle } from '../types/game';
+
+interface RGB {
+  r: number;
+  g: number;
+  b: number;
+}
+
+function hexToRgb(hex: string): RGB {
+  const h = hex.replace('#', '');
+  const full =
+    h.length === 3
+      ? h.split('').map((c) => c + c).join('')
+      : h.padEnd(6, '0').slice(0, 6);
+  const n = parseInt(full, 16);
+  return {
+    r: (n >> 16) & 255,
+    g: (n >> 8) & 255,
+    b: n & 255,
+  };
+}
+
+const MAX_PARTICLES = 420;
+const TARGET_SAMPLE = 240;
+const PADDING_RATIO = 0.08;
+
+export class CloudParticleEngine {
+  private parts: Particle[] = [];
+  private phase: CloudPhase = 'idle';
+  private color: string = '#ffffff';
+  private rgb: RGB = { r: 255, g: 255, b: 255 };
+  private time = 0;
+  private pulse = 0;
+  private readonly offscreen: HTMLCanvasElement;
+  private readonly octx: CanvasRenderingContext2D;
+
+  constructor() {
+    this.offscreen = document.createElement('canvas');
+    const ctx = this.offscreen.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('CloudParticleEngine: 2D context offscreen tidak tersedia');
+    }
+    this.octx = ctx;
+  }
+
+  private getPhaseInternal(): CloudPhase {
+    return this.phase;
+  }
+
+  getPhase(): CloudPhase {
+    return this.getPhaseInternal();
+  }
+
+  /**
+   * Render teks ke offscreen, sampling piksel untuk target posisi partikel.
+   */
+  setTargetText(
+    text: string,
+    color: string,
+    width: number,
+    height: number
+  ): void {
+    this.color = color;
+    this.rgb = hexToRgb(color);
+
+    const w = Math.max(64, Math.floor(width));
+    const h = Math.max(64, Math.floor(height));
+    if (this.offscreen.width !== w || this.offscreen.height !== h) {
+      this.offscreen.width = w;
+      this.offscreen.height = h;
+    }
+    const ctx = this.octx;
+    ctx.clearRect(0, 0, w, h);
+
+    const fontSize = Math.floor(Math.min(w, h) * 0.55);
+    ctx.font = `900 ${fontSize}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(text, w / 2, h / 2);
+
+    const img = ctx.getImageData(0, 0, w, h);
+    const data = img.data;
+    const step = 4;
+    const candidates: { x: number; y: number }[] = [];
+    for (let y = 0; y < h; y += step) {
+      for (let x = 0; x < w; x += step) {
+        const a = data[(y * w + x) * 4 + 3];
+        if (a > 128) {
+          candidates.push({ x, y });
+        }
+      }
+    }
+    if (candidates.length === 0) {
+      candidates.push({ x: w / 2, y: h / 2 });
+    }
+
+    // Pilih sampel target secara acak merata
+    const targets: { x: number; y: number }[] = [];
+    const need = Math.min(
+      MAX_PARTICLES,
+      Math.max(80, Math.floor(candidates.length / 3))
+    );
+    if (candidates.length >= need) {
+      const stride = candidates.length / need;
+      for (let i = 0; i < need; i++) {
+        targets.push(candidates[Math.floor(i * stride)]);
+      }
+    } else {
+      let i = 0;
+      while (targets.length < need) {
+        targets.push(candidates[i % candidates.length]);
+        i++;
+      }
+    }
+
+    // Sesuaikan jumlah partikel
+    while (this.parts.length < targets.length) {
+      this.parts.push({
+        x: w / 2 + (Math.random() - 0.5) * w,
+        y: h / 2 + (Math.random() - 0.5) * h,
+        vx: 0,
+        vy: 0,
+        targetX: w / 2,
+        targetY: h / 2,
+        size: 6 + Math.random() * 8,
+        alpha: 0,
+        color,
+      });
+    }
+    if (this.parts.length > targets.length) {
+      this.parts.length = targets.length;
+    }
+
+    for (let i = 0; i < targets.length; i++) {
+      const p = this.parts[i];
+      const t = targets[i];
+      // Beri sedikit random jitter agar tidak kaku
+      p.targetX = t.x + (Math.random() - 0.5) * 4;
+      p.targetY = t.y + (Math.random() - 0.5) * 4;
+      p.color = color;
+      p.size = 6 + Math.random() * 8;
+    }
+    void TARGET_SAMPLE;
+    void PADDING_RATIO;
+
+    this.phase = 'forming';
+  }
+
+  dissolve(intensity: number = 1): void {
+    if (this.phase === 'idle') return;
+    const k = Math.max(0.2, Math.min(2, intensity));
+    for (const p of this.parts) {
+      const dx = p.x - (p.targetX || p.x);
+      const dy = p.y - (p.targetY || p.y);
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = dx / len;
+      const ny = dy / len;
+      const speed = 80 + Math.random() * 120;
+      p.vx += (nx * 0.6 + (Math.random() - 0.5) * 0.8) * speed * k;
+      p.vy += (ny * 0.4 - 0.9 - Math.random() * 0.5) * speed * k;
+    }
+    this.phase = 'dissolving';
+  }
+
+  updateAndDraw(
+    ctx: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    anchor: FaceAnchor,
+    isSpeaking: boolean
+  ): void {
+    const dt = 1 / 60;
+    this.time += dt;
+
+    // target anchor di canvas (pusat teks)
+    const anchorCx = anchor.x * width;
+    const anchorCy = anchor.y * height;
+    const scale = anchor.scale;
+
+    // offset agar target teks bergerak bersama wajah
+    let offsetX = anchorCx - width / 2;
+    let offsetY = anchorCy - height / 2;
+    if (!anchor.detected) {
+      offsetX = 0;
+      offsetY = 0;
+    }
+
+    // pulse saat berbicara
+    const targetPulse = isSpeaking ? 1 : 0;
+    this.pulse += (targetPulse - this.pulse) * Math.min(1, dt * 6);
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    for (let i = 0; i < this.parts.length; i++) {
+      const p = this.parts[i];
+
+      if (this.phase === 'forming' || this.phase === 'holding') {
+        const tx = p.targetX + offsetX;
+        const ty = p.targetY + offsetY;
+        const dx = tx - p.x;
+        const dy = ty - p.y;
+        const k = this.phase === 'forming' ? 0.12 : 0.18;
+        p.vx += dx * k * dt * 12;
+        p.vy += dy * k * dt * 12;
+        // friksi
+        p.vx *= 0.88;
+        p.vy *= 0.88;
+        // getaran lembut saat berbicara
+        if (isSpeaking) {
+          p.vx += (Math.random() - 0.5) * 14;
+          p.vy += (Math.random() - 0.5) * 14;
+        }
+        p.x += p.vx * dt * 60;
+        p.y += p.vy * dt * 60;
+        const targetAlpha = 0.85;
+        p.alpha += (targetAlpha - p.alpha) * Math.min(1, dt * 5);
+
+        // cek selesai forming
+      } else if (this.phase === 'dissolving') {
+        // terbang ke atas/samping
+        p.vy -= 24 * dt * 60 * 0.05;
+        p.vx *= 0.985;
+        p.vy *= 0.985;
+        p.x += p.vx * dt * 60;
+        p.y += p.vy * dt * 60;
+        p.alpha -= dt * 1.1;
+        if (p.alpha < 0) p.alpha = 0;
+      }
+
+      if (p.alpha <= 0.01) continue;
+
+      const cx = Math.max(0, Math.min(width, p.x));
+      const cy = Math.max(0, Math.min(height, p.y));
+      const sizeMul = 1 + this.pulse * 0.35 * Math.sin(this.time * 9 + i * 0.3);
+      const r = Math.max(1, p.size * sizeMul * (0.7 + 0.3 * scale));
+      const alpha = Math.max(0, Math.min(1, p.alpha * (0.75 + this.pulse * 0.25)));
+
+      const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, r * 2.2);
+      grad.addColorStop(0, `rgba(${this.rgb.r},${this.rgb.g},${this.rgb.b},${alpha})`);
+      grad.addColorStop(1, `rgba(${this.rgb.r},${this.rgb.g},${this.rgb.b},0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+
+    // transisi fase
+    if (this.phase === 'forming') {
+      let far = 0;
+      let sum = 0;
+      for (const p of this.parts) {
+        const dx = p.targetX + offsetX - p.x;
+        const dy = p.targetY + offsetY - p.y;
+        sum += Math.hypot(dx, dy);
+      }
+      far = sum / Math.max(1, this.parts.length);
+      if (far < 8) {
+        this.phase = 'holding';
+      }
+    } else if (this.phase === 'dissolving') {
+      let anyVisible = false;
+      for (const p of this.parts) {
+        if (p.alpha > 0.02 && p.y > -20 && p.y < height + 40) {
+          anyVisible = true;
+          break;
+        }
+      }
+      if (!anyVisible) {
+        this.parts.length = 0;
+        this.phase = 'idle';
+      }
+    }
+  }
+}
+```
+
+---
+
+=== src/engine/motionDetector.ts ===
+
+```ts
+import type { RoiBox } from '../types/game';
+
+const SMALL_W = 64;
+const SMALL_H = 48;
+const PIXEL_DIFF_THRESHOLD = 38;
+const RATIO_THRESHOLD = 0.14;
+const COOLDOWN_MS = 600;
+
+export class WaveMotionDetector {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly prev: Uint8ClampedArray;
+  private readonly cur: Uint8ClampedArray;
+  private lastTriggerAt = 0;
+  private hasPrev = false;
+
+  constructor() {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = SMALL_W;
+    this.canvas.height = SMALL_H;
+    const ctx = this.canvas.getContext('2d', {
+      willReadFrequently: true,
+      alpha: false,
+    });
+    if (!ctx) {
+      throw new Error('WaveMotionDetector: 2D context tidak tersedia');
+    }
+    this.ctx = ctx;
+    this.prev = new Uint8ClampedArray(SMALL_W * SMALL_H * 4);
+    this.cur = new Uint8ClampedArray(SMALL_W * SMALL_H * 4);
+  }
+
+  /**
+   * Bandingkan frame video saat ini dengan frame sebelumnya pada ROI.
+   * Mengembalikan true bila rata-rata perubahan piksel melewati threshold
+   * dan cooldown sudah lewat.
+   */
+  detectWave(video: HTMLVideoElement, roiNormalized: RoiBox): boolean {
+    if (!video || video.readyState < 2) return false;
+
+    const now = performance.now();
+    if (now - this.lastTriggerAt < COOLDOWN_MS) {
+      // tetap gambar supaya tidak menumpuk perbedaan
+      this.drawSmall(video, roiNormalized);
+      this.ctx.getImageData(0, 0, SMALL_W, SMALL_H).data.forEach((_, i) => {
+        this.prev[i] = this.cur[i];
+      });
+      this.hasPrev = true;
+      return false;
+    }
+
+    this.drawSmall(video, roiNormalized);
+    const img = this.ctx.getImageData(0, 0, SMALL_W, SMALL_H);
+    const data = img.data;
+
+    if (!this.hasPrev) {
+      data.forEach((v, i) => {
+        this.prev[i] = v;
+      });
+      this.hasPrev = true;
+      return false;
+    }
+
+    let changed = 0;
+    const total = SMALL_W * SMALL_H;
+    for (let i = 0; i < total; i++) {
+      const idx = i * 4;
+      const dr = Math.abs(data[idx] - this.prev[idx]);
+      const dg = Math.abs(data[idx + 1] - this.prev[idx + 1]);
+      const db = Math.abs(data[idx + 2] - this.prev[idx + 2]);
+      const diff = (dr + dg + db) / 3;
+      if (diff > PIXEL_DIFF_THRESHOLD) changed++;
+      this.prev[idx] = data[idx];
+      this.prev[idx + 1] = data[idx + 1];
+      this.prev[idx + 2] = data[idx + 2];
+      this.prev[idx + 3] = data[idx + 3];
+    }
+
+    const ratio = changed / total;
+    if (ratio >= RATIO_THRESHOLD) {
+      this.lastTriggerAt = now;
+      return true;
+    }
+    return false;
+  }
+
+  private drawSmall(video: HTMLVideoElement, roi: RoiBox): void {
+    const vw = video.videoWidth || 1;
+    const vh = video.videoHeight || 1;
+    const sx = Math.max(0, Math.floor(roi.x * vw));
+    const sy = Math.max(0, Math.floor(roi.y * vh));
+    const sw = Math.max(1, Math.floor(roi.w * vw));
+    const sh = Math.max(1, Math.floor(roi.h * vh));
+    this.ctx.drawImage(video, sx, sy, sw, sh, 0, 0, SMALL_W, SMALL_H);
+  }
+}
+```
+

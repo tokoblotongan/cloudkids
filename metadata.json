@@ -1,0 +1,6 @@
+{
+  "name": "CloudKids",
+  "description": "Game AR belajar huruf (A-Z) dan angka (0-9) ramah anak dengan partikel awan, pelacakan wajah, dan interaksi kibasan tangan.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

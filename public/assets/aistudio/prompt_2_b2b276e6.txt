@@ -1,0 +1,764 @@
+
+
+=== src/hooks/useFaceTracker.ts ===
+
+```ts
+import { useEffect, useRef, useState } from 'react';
+import type { FaceAnchor } from '../types/game';
+
+const DEFAULT_ANCHOR: FaceAnchor = {
+  x: 0.5,
+  y: 0.45,
+  scale: 1,
+  detected: false,
+};
+
+const SEND_INTERVAL_MS = 100;
+
+interface WorkerResultMessage {
+  type: 'result';
+  ts: number;
+  anchor: FaceAnchor;
+}
+
+interface WorkerReadyMessage {
+  type: 'ready';
+}
+
+interface WorkerErrorMessage {
+  type: 'error';
+  message: string;
+}
+
+type WorkerMessage = WorkerResultMessage | WorkerReadyMessage | WorkerErrorMessage;
+
+export interface UseFaceTrackerResult {
+  anchor: FaceAnchor;
+  isWorkerReady: boolean;
+}
+
+export function useFaceTracker(
+  videoRef: React.RefObject<HTMLVideoElement | null>,
+  enabled: boolean
+): UseFaceTrackerResult {
+  const [anchor, setAnchor] = useState<FaceAnchor>(DEFAULT_ANCHOR);
+  const [isWorkerReady, setIsWorkerReady] = useState(false);
+
+  const workerRef = useRef<Worker | null>(null);
+  const intervalRef = useRef<number | null>(null);
+  const busyRef = useRef(false);
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
+  useEffect(() => {
+    if (!enabled) {
+      if (intervalRef.current !== null) {
+        window.clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+      setAnchor(DEFAULT_ANCHOR);
+      return;
+    }
+
+    let cancelled = false;
+
+    const startWorker = () => {
+      if (workerRef.current) return;
+      try {
+        const worker = new Worker(
+          new URL('../engine/vision.worker.ts', import.meta.url),
+          { type: 'module' }
+        );
+        workerRef.current = worker;
+
+        worker.onmessage = (ev: MessageEvent<WorkerMessage>) => {
+          const msg = ev.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'ready') {
+            if (!cancelled) setIsWorkerReady(true);
+            return;
+          }
+          if (msg.type === 'error') {
+            if (!cancelled) setIsWorkerReady(false);
+            return;
+          }
+          if (msg.type === 'result') {
+            busyRef.current = false;
+            if (cancelled) return;
+            const a = msg.anchor;
+            if (
+              a &&
+              typeof a.x === 'number' &&
+              typeof a.y === 'number' &&
+              typeof a.scale === 'number' &&
+              typeof a.detected === 'boolean'
+            ) {
+              setAnchor(a);
+            } else {
+              setAnchor(DEFAULT_ANCHOR);
+            }
+          }
+        };
+
+        worker.onerror = () => {
+          busyRef.current = false;
+          if (!cancelled) setIsWorkerReady(false);
+        };
+      } catch {
+        if (!cancelled) setIsWorkerReady(false);
+      }
+    };
+
+    startWorker();
+
+    const sendFrame = () => {
+      if (cancelled || busyRef.current) return;
+      const video = videoRef.current;
+      const worker = workerRef.current;
+      if (!video || !worker) return;
+      if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+        return;
+      }
+      busyRef.current = true;
+      createImageBitmap(video)
+        .then((bitmap) => {
+          if (cancelled || !workerRef.current) {
+            bitmap.close();
+            busyRef.current = false;
+            return;
+          }
+          const ts = performance.now();
+          workerRef.current.postMessage(
+            { type: 'frame', bitmap, ts },
+            [bitmap]
+          );
+        })
+        .catch(() => {
+          busyRef.current = false;
+        });
+    };
+
+    intervalRef.current = window.setInterval(sendFrame, SEND_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      if (intervalRef.current !== null) {
+        window.clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+      if (workerRef.current) {
+        try {
+          workerRef.current.terminate();
+        } catch {
+          // abaikan
+        }
+        workerRef.current = null;
+      }
+      busyRef.current = false;
+      setIsWorkerReady(false);
+    };
+  }, [enabled, videoRef]);
+
+  return { anchor, isWorkerReady };
+}
+```
+
+---
+
+=== src/hooks/useVoiceMeter.ts ===
+
+```ts
+import { useEffect, useRef, useState } from 'react';
+
+export type MicStatus = 'idle' | 'active' | 'denied' | 'unsupported';
+
+export interface UseVoiceMeterResult {
+  volume: number;
+  isSpeaking: boolean;
+  micStatus: MicStatus;
+}
+
+const DEFAULT_THRESHOLD = 0.12;
+const POLL_INTERVAL_MS = 60;
+
+export function useVoiceMeter(
+  enabled: boolean,
+  threshold: number = DEFAULT_THRESHOLD
+): UseVoiceMeterResult {
+  const [volume, setVolume] = useState(0);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [micStatus, setMicStatus] = useState<MicStatus>('idle');
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const bufferRef = useRef<Uint8Array | null>(null);
+  const intervalRef = useRef<number | null>(null);
+  const thresholdRef = useRef(threshold);
+  thresholdRef.current = threshold;
+
+  useEffect(() => {
+    if (!enabled) {
+      if (intervalRef.current !== null) {
+        window.clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+      try {
+        sourceRef.current?.disconnect();
+      } catch {
+        // abaikan
+      }
+      try {
+        analyserRef.current?.disconnect();
+      } catch {
+        // abaikan
+      }
+      if (audioCtxRef.current) {
+        try {
+          void audioCtxRef.current.close();
+        } catch {
+          // abaikan
+        }
+        audioCtxRef.current = null;
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+      analyserRef.current = null;
+      sourceRef.current = null;
+      bufferRef.current = null;
+      setVolume(0);
+      setIsSpeaking(false);
+      setMicStatus('idle');
+      return;
+    }
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      setMicStatus('unsupported');
+      setIsSpeaking(false);
+      return;
+    }
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) {
+      setMicStatus('unsupported');
+      setIsSpeaking(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    const start = async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+
+        const ctx = new AudioCtx();
+        audioCtxRef.current = ctx;
+        if (ctx.state === 'suspended') {
+          try {
+            await ctx.resume();
+          } catch {
+            // abaikan
+          }
+        }
+
+        const source = ctx.createMediaStreamSource(stream);
+        sourceRef.current = source;
+
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        analyser.smoothingTimeConstant = 0.6;
+        analyserRef.current = analyser;
+        source.connect(analyser);
+
+        const buf = new Uint8Array(analyser.fftSize);
+        bufferRef.current = buf;
+
+        setMicStatus('active');
+
+        intervalRef.current = window.setInterval(() => {
+          const a = analyserRef.current;
+          const b = bufferRef.current;
+          if (!a || !b) return;
+          a.getByteTimeDomainData(b);
+          let sum = 0;
+          for (let i = 0; i < b.length; i++) {
+            const v = (b[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / b.length);
+          const vol = Math.max(0, Math.min(1, rms));
+          setVolume(vol);
+          setIsSpeaking(vol >= thresholdRef.current);
+        }, POLL_INTERVAL_MS);
+      } catch (err) {
+        if (cancelled) return;
+        const e = err as { name?: string };
+        if (
+          e.name === 'NotAllowedError' ||
+          e.name === 'PermissionDeniedError' ||
+          e.name === 'SecurityError'
+        ) {
+          setMicStatus('denied');
+        } else if (e.name === 'NotFoundError') {
+          setMicStatus('unsupported');
+        } else {
+          setMicStatus('denied');
+        }
+        setIsSpeaking(false);
+        setVolume(0);
+      }
+    };
+
+    void start();
+
+    return () => {
+      cancelled = true;
+      if (intervalRef.current !== null) {
+        window.clearInterval(intervalRef.current);
+        intervalRef.current = null;
+      }
+      try {
+        sourceRef.current?.disconnect();
+      } catch {
+        // abaikan
+      }
+      try {
+        analyserRef.current?.disconnect();
+      } catch {
+        // abaikan
+      }
+      if (audioCtxRef.current) {
+        try {
+          void audioCtxRef.current.close();
+        } catch {
+          // abaikan
+        }
+        audioCtxRef.current = null;
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+      analyserRef.current = null;
+      sourceRef.current = null;
+      bufferRef.current = null;
+    };
+  }, [enabled]);
+
+  return { volume, isSpeaking, micStatus };
+}
+```
+
+---
+
+=== src/utils/audioPlayer.ts ===
+
+```ts
+import type { LessonItem } from '../types/game';
+
+interface ActiveAudio {
+  audio: HTMLAudioElement;
+  cleanup: () => void;
+}
+
+let active: ActiveAudio | null = null;
+
+function stopActive(): void {
+  if (!active) return;
+  try {
+    active.cleanup();
+  } catch {
+    // abaikan
+  }
+  active = null;
+}
+
+function speakFallback(text: string): void {
+  if (typeof window === 'undefined') return;
+  const synth = window.speechSynthesis;
+  if (!synth) return;
+  try {
+    synth.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    utter.lang = 'id-ID';
+    utter.rate = 0.85;
+    utter.pitch = 1.1;
+    synth.speak(utter);
+  } catch {
+    // abaikan
+  }
+}
+
+export function playLessonAudio(item: LessonItem): void {
+  if (typeof window === 'undefined') return;
+  stopActive();
+
+  const src = `/audio/${item.id}.mp3`;
+  const audio = new Audio();
+  audio.preload = 'auto';
+  audio.src = src;
+
+  let fellBack = false;
+
+  const fallback = () => {
+    if (fellBack) return;
+    fellBack = true;
+    stopActive();
+    speakFallback(item.speechText);
+  };
+
+  const cleanup = () => {
+    try {
+      audio.pause();
+      audio.removeAttribute('src');
+      audio.load();
+    } catch {
+      // abaikan
+    }
+  };
+
+  active = { audio, cleanup };
+
+  audio.addEventListener('error', fallback, { once: true });
+
+  const onEnded = () => {
+    stopActive();
+  };
+  audio.addEventListener('ended', onEnded, { once: true });
+
+  const playPromise = audio.play();
+  if (playPromise && typeof playPromise.catch === 'function') {
+    playPromise.catch(() => {
+      fallback();
+    });
+  }
+}
+```
+
+---
+
+=== src/components/CameraStage.tsx ===
+
+```tsx
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { FaceAnchor, LessonItem, RoiBox } from '../types/game';
+import { CloudParticleEngine } from '../engine/cloudParticles';
+import { WaveMotionDetector } from '../engine/motionDetector';
+import { useFaceTracker } from '../hooks/useFaceTracker';
+
+export interface CameraStageProps {
+  activeLesson: LessonItem | null;
+  replayTrigger: number;
+  isSpeaking: boolean;
+  onWaveDissolve?: () => void;
+}
+
+type CameraStatus = 'idle' | 'requesting' | 'ready' | 'denied' | 'error';
+
+export default function CameraStage({
+  activeLesson,
+  replayTrigger,
+  isSpeaking,
+  onWaveDissolve,
+}: CameraStageProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const engineRef = useRef<CloudParticleEngine | null>(null);
+  const detectorRef = useRef<WaveMotionDetector | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const lastTsRef = useRef<number | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const anchorRef = useRef<FaceAnchor>({
+    x: 0.5,
+    y: 0.45,
+    scale: 1,
+    detected: false,
+  });
+  const isSpeakingRef = useRef(isSpeaking);
+  isSpeakingRef.current = isSpeaking;
+  const onWaveRef = useRef(onWaveDissolve);
+  onWaveRef.current = onWaveDissolve;
+
+  const [status, setStatus] = useState<CameraStatus>('idle');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const { anchor, isWorkerReady } = useFaceTracker(videoRef, status === 'ready');
+  anchorRef.current = anchor;
+  void isWorkerReady;
+
+  // Init engine & detector sekali
+  useEffect(() => {
+    try {
+      engineRef.current = new CloudParticleEngine();
+    } catch {
+      engineRef.current = null;
+    }
+    try {
+      detectorRef.current = new WaveMotionDetector();
+    } catch {
+      detectorRef.current = null;
+    }
+    return () => {
+      engineRef.current = null;
+      detectorRef.current = null;
+    };
+  }, []);
+
+  // Start camera
+  useEffect(() => {
+    let cancelled = false;
+
+    const start = async () => {
+      setStatus('requesting');
+      setErrorMsg(null);
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia
+      ) {
+        setStatus('error');
+        setErrorMsg('Kamera tidak tersedia di perangkat ini.');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: 'user',
+            width: { ideal: 640 },
+            height: { ideal: 480 },
+          },
+          audio: false,
+        });
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        const video = videoRef.current;
+        if (!video) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        video.srcObject = stream;
+        await video.play();
+        if (!cancelled) setStatus('ready');
+      } catch (err) {
+        if (cancelled) return;
+        const e = err as { name?: string; message?: string };
+        if (
+          e.name === 'NotAllowedError' ||
+          e.name === 'PermissionDeniedError'
+        ) {
+          setStatus('denied');
+          setErrorMsg(
+            'Izin kamera belum diberikan. Minta orang tua mengizinkan kamera ya.'
+          );
+        } else if (e.name === 'NotFoundError') {
+          setStatus('error');
+          setErrorMsg('Kamera tidak ditemukan di perangkat ini.');
+        } else {
+          setStatus('error');
+          setErrorMsg('Kamera belum bisa dinyalakan. Coba lagi ya.');
+        }
+      }
+    };
+
+    void start();
+
+    return () => {
+      cancelled = true;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+      const video = videoRef.current;
+      if (video) video.srcObject = null;
+    };
+  }, []);
+
+  // Set target text ketika lesson atau replayTrigger berubah
+  const lastLessonIdRef = useRef<string | null>(null);
+  const lastReplayRef = useRef<number>(-1);
+
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    if (!activeLesson) {
+      engine.dissolve(1);
+      lastLessonIdRef.current = null;
+      lastReplayRef.current = replayTrigger;
+      return;
+    }
+    const changedLesson = lastLessonIdRef.current !== activeLesson.id;
+    const changedReplay = lastReplayRef.current !== replayTrigger;
+    if (!changedLesson && !changedReplay) return;
+    lastLessonIdRef.current = activeLesson.id;
+    lastReplayRef.current = replayTrigger;
+    const canvas = canvasRef.current;
+    const w = canvas?.width ?? 640;
+    const h = canvas?.height ?? 480;
+    engine.setTargetText(activeLesson.label, activeLesson.color, w, h);
+  }, [activeLesson, replayTrigger]);
+
+  // Loop rAF
+  useEffect(() => {
+    const loop = (now: number) => {
+      const canvas = canvasRef.current;
+      const container = containerRef.current;
+      const video = videoRef.current;
+      if (!canvas || !container) {
+        rafRef.current = requestAnimationFrame(loop);
+        return;
+      }
+
+      const rect = container.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.round(rect.width * dpr));
+      const targetH = Math.max(1, Math.round(rect.height * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        rafRef.current = requestAnimationFrame(loop);
+        return;
+      }
+
+      const prev = lastTsRef.current;
+      lastTsRef.current = now;
+      const dt = prev !== null ? Math.min(0.05, (now - prev) / 1000) : 0;
+      void dt;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const engine = engineRef.current;
+      const detector = detectorRef.current;
+      const anchorNow = anchorRef.current;
+
+      if (engine) {
+        engine.updateAndDraw(
+          ctx,
+          canvas.width,
+          canvas.height,
+          anchorNow,
+          isSpeakingRef.current
+        );
+
+        if (
+          detector &&
+          video &&
+          status === 'ready' &&
+          engine.getPhase() === 'holding'
+        ) {
+          const roi: RoiBox = {
+            x: Math.max(0, anchorNow.x - 0.225),
+            y: Math.max(0, anchorNow.y - 0.175),
+            w: 0.45,
+            h: 0.35,
+          };
+          const wave = detector.detectWave(video, roi);
+          if (wave) {
+            engine.dissolve(1);
+            onWaveRef.current?.();
+          }
+        }
+      }
+
+      rafRef.current = requestAnimationFrame(loop);
+    };
+
+    rafRef.current = requestAnimationFrame(loop);
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastTsRef.current = null;
+    };
+  }, [status]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="relative w-full h-full overflow-hidden bg-slate-900"
+    >
+      {/* Wrapper video+canvas yang di-mirror; UI/teks di luar wrapper agar tidak ikut terbalik */}
+      <div className="absolute inset-0 scale-x-[-1]">
+        <video
+          ref={videoRef}
+          className="absolute inset-0 h-full w-full object-cover"
+          autoPlay
+          playsInline
+          muted
+        />
+        <canvas
+          ref={canvasRef}
+          className="absolute inset-0 h-full w-full pointer-events-none"
+        />
+      </div>
+
+      {status === 'requesting' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-slate-900/70 text-white text-center px-6">
+          <div>
+            <div className="text-lg font-semibold">Menyiapkan kamera…</div>
+            <div className="text-sm opacity-80 mt-1">
+              Izinkan kamera agar awan ajaib bisa muncul.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {(status === 'denied' || status === 'error') && (
+        <div className="absolute inset-0 flex items-center justify-center bg-slate-900/80 text-white text-center px-6">
+          <div>
+            <div className="text-lg font-semibold">Kamera belum aktif</div>
+            <div className="text-sm opacity-90 mt-2">
+              {errorMsg ?? 'Terjadi kendala saat menyalakan kamera.'}
+            </div>
+            <button
+              type="button"
+              className="mt-4 rounded-xl bg-sky-500 px-4 py-2 text-sm font-semibold text-white shadow hover:bg-sky-600"
+              onClick={() => {
+                setErrorMsg(null);
+                setStatus('requesting');
+                // trigger ulang start lewat reload ringan? Cukup minta user muat ulang.
+                window.location.reload();
+              }}
+            >
+              Coba Lagi
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+```
+
+---
+
