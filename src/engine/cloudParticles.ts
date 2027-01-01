@@ -1,4 +1,4 @@
-import type { CloudPhase, FaceAnchor, Particle } from '../types/game';
+import type { CloudPhase, FaceAnchor } from '../types/game';
 
 interface RGB {
   r: number;
@@ -6,29 +6,36 @@ interface RGB {
   b: number;
 }
 
-interface OrbitStar {
-  angle: number;
-  speed: number;
-  radiusRatio: number;
-  bobPhase: number;
-  size: number;
-  color: string;
-  spriteIndex: number;
-  twinklePhase: number;
-}
-
-interface Sparkle {
+interface WispyParticle {
   x: number;
   y: number;
   vx: number;
   vy: number;
+  targetX: number;
+  targetY: number;
   size: number;
   alpha: number;
-  life: number;
-  maxLife: number;
+  baseAlpha: number;
   rotation: number;
-  spin: number;
+  rotSpeed: number;
   spriteIndex: number;
+  isCoreAccent: boolean;
+  seed: number;
+}
+
+interface MicroDust {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  orbitAngle: number;
+  orbitRadius: number;
+  orbitSpeed: number;
+  size: number;
+  alpha: number;
+  twinklePhase: number;
+  twinkleSpeed: number;
+  color: string;
 }
 
 function hexToRgb(hex: string): RGB {
@@ -45,14 +52,13 @@ function hexToRgb(hex: string): RGB {
   };
 }
 
-/** Campur warna dengan putih agar menjadi pastel lembut ramah anak. */
-function mixWithWhite(rgb: RGB, whiteRatio: number): RGB {
-  const w = Math.max(0, Math.min(1, whiteRatio));
-  const c = 1 - w;
+function mixRgb(a: RGB, b: RGB, ratio: number): RGB {
+  const t = Math.max(0, Math.min(1, ratio));
+  const inv = 1 - t;
   return {
-    r: Math.round(rgb.r * c + 255 * w),
-    g: Math.round(rgb.g * c + 255 * w),
-    b: Math.round(rgb.b * c + 255 * w),
+    r: Math.round(a.r * inv + b.r * t),
+    g: Math.round(a.g * inv + b.g * t),
+    b: Math.round(a.b * inv + b.b * t),
   };
 }
 
@@ -60,51 +66,36 @@ function rgbCss(rgb: RGB, alpha = 1): string {
   return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
 }
 
-const MAX_PARTICLES = 220;
-const MIN_PARTICLES = 64;
-const MAX_SPARKLES = 56;
-const ORBIT_STAR_COUNT = 10;
-const SAMPLE_STEP = 6;
-const TARGET_JITTER = 2;
-const SPRITE_SIZE = 64;
-const SPARKLE_SPRITE_SIZE = 40;
-/** Faktor lerp posisi mengikuti wajah anak seperti balon udara lembut. */
-const ANCHOR_LERP = 0.08;
-const ROUNDED_FONT_STACK = "'Fredoka', 'Nunito', 'Comic Sans MS', sans-serif";
+const ICE_WHITE_RGB: RGB = { r: 215, g: 238, b: 255 };
+const ICE_BLUE_RGB: RGB = { r: 130, g: 202, b: 255 };
 
-/** Palet bintang/sparkle warna-warni ceria ramah anak. */
-const RAINBOW_STAR_COLORS: string[] = [
-  '#FFE066',
-  '#FF8FAB',
-  '#72EFDD',
-  '#A5D8FF',
-  '#C8B6FF',
-  '#FFC078',
-];
+const SPRITE_SIZE = 64;
+const WISPY_VARIANT_COUNT = 3;
+const MAX_PARTICLES = 190;
+const MIN_PARTICLES = 68;
+const MICRO_DUST_COUNT = 52;
+const SAMPLE_STEP = 7;
+const TARGET_JITTER = 9;
+const ANCHOR_LERP = 0.08;
+const CLEAN_FONT_STACK = "system-ui, -apple-system, 'Segoe UI', Roboto, 'Nunito', sans-serif";
 
 export class CloudParticleEngine {
-  private parts: Particle[] = [];
-  private orbitStars: OrbitStar[] = [];
-  private sparkles: Sparkle[] = [];
+  private parts: WispyParticle[] = [];
+  private dusts: MicroDust[] = [];
   private phase: CloudPhase = 'idle';
   private activeText = '';
-  private activeColor = '#4DABF7';
-  private baseRgb: RGB = { r: 77, g: 171, b: 247 };
-  private pastelTopRgb: RGB = { r: 235, g: 246, b: 255 };
-  private pastelBottomRgb: RGB = { r: 120, g: 190, b: 255 };
+  private activeColor = '#74C0FC';
+  private baseRgb: RGB = { r: 116, g: 192, b: 252 };
+  private accentRgb: RGB = ICE_BLUE_RGB;
   private baseFontSize = 180;
   private coreAlpha = 0;
 
-  // Lokasi sudut kiri atas aktual glyph (relatif pusat) agar kilauan glossy selalu menempel pas
-  private highlightX = -32;
-  private highlightY = -56;
-
-  // Smoothing posisi anchor
+  // Smoothing posisi anchor (mengalir lembut mengikuti anak)
   private currentX = 0;
   private currentY = 0;
   private hasAnchorPos = false;
 
-  // Rotasi saat dissolve
+  // Rotasi saat dissolve (kibas tangan)
   private dissolveAngle = 0;
   private dissolveSpin = 0;
 
@@ -112,15 +103,14 @@ export class CloudParticleEngine {
   private timeMs = 0;
   private pulse = 0;
   private smoothVolume = 0;
-  private sparkleCooldown = 0;
 
   private lastTintedColor = '';
   private readonly offscreen: HTMLCanvasElement;
   private readonly octx: CanvasRenderingContext2D;
-  private readonly cloudSprite: HTMLCanvasElement;
-  private readonly tintedSprite: HTMLCanvasElement;
-  private readonly tctx: CanvasRenderingContext2D;
-  private readonly starSprites: HTMLCanvasElement[] = [];
+  /** 3 variasi sprite asap berserat putih-biru es (pre-rendered sekali). */
+  private readonly baseWispySprites: HTMLCanvasElement[] = [];
+  /** 3 variasi sprite asap inti dengan aksen lembut warna item.color. */
+  private readonly tintedWispySprites: HTMLCanvasElement[] = [];
 
   constructor() {
     this.offscreen = document.createElement('canvas');
@@ -130,157 +120,115 @@ export class CloudParticleEngine {
     }
     this.octx = ctx;
 
-    // Sprite puff awan putih lembut dibuat sekali
-    this.cloudSprite = document.createElement('canvas');
-    this.cloudSprite.width = SPRITE_SIZE;
-    this.cloudSprite.height = SPRITE_SIZE;
-    const sctx = this.cloudSprite.getContext('2d');
-    if (sctx) {
-      const half = SPRITE_SIZE / 2;
-      const grad = sctx.createRadialGradient(half, half, 0, half, half, half);
-      grad.addColorStop(0, 'rgba(255, 255, 255, 0.30)');
-      grad.addColorStop(0.45, 'rgba(255, 255, 255, 0.14)');
-      grad.addColorStop(0.75, 'rgba(255, 255, 255, 0.04)');
-      grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-      sctx.fillStyle = grad;
-      sctx.fillRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
+    // 1. Buat 3 variasi sprite asap berserat (procedural wispy smoke) sekali saat init
+    for (let v = 0; v < WISPY_VARIANT_COUNT; v++) {
+      this.baseWispySprites.push(this.createWispySmokeSprite(v));
+
+      const tinted = document.createElement('canvas');
+      tinted.width = SPRITE_SIZE;
+      tinted.height = SPRITE_SIZE;
+      this.tintedWispySprites.push(tinted);
     }
 
-    // Sprite puff pastel (diperbarui hanya saat warna pelajaran berubah)
-    this.tintedSprite = document.createElement('canvas');
-    this.tintedSprite.width = SPRITE_SIZE;
-    this.tintedSprite.height = SPRITE_SIZE;
-    const tctx = this.tintedSprite.getContext('2d');
-    if (!tctx) {
-      throw new Error('CloudParticleEngine: 2D context tinted sprite tidak tersedia');
-    }
-    this.tctx = tctx;
-
-    // Buat sprite bintang warna-warni sekali saat init
-    for (let i = 0; i < RAINBOW_STAR_COLORS.length; i++) {
-      const c = document.createElement('canvas');
-      c.width = SPARKLE_SPRITE_SIZE;
-      c.height = SPARKLE_SPRITE_SIZE;
-      const sc = c.getContext('2d');
-      if (sc) {
-        const rgb = hexToRgb(RAINBOW_STAR_COLORS[i]);
-        const soft = mixWithWhite(rgb, 0.35);
-        this.drawStarSprite(sc, rgbCss(soft, 0.98), rgbCss(rgb, 0.55));
-      }
-      this.starSprites.push(c);
-    }
-
-    // Inisialisasi 10 bintang orbit ceria di sekeliling huruf
-    for (let i = 0; i < ORBIT_STAR_COUNT; i++) {
-      const baseAngle = (i / ORBIT_STAR_COUNT) * Math.PI * 2;
-      this.orbitStars.push({
-        angle: baseAngle,
-        speed: (i % 2 === 0 ? 1 : -1) * (0.45 + (i % 3) * 0.16),
-        radiusRatio: 0.56 + (i % 3) * 0.11,
-        bobPhase: i * 1.15,
-        size: 16 + (i % 3) * 6,
-        color: RAINBOW_STAR_COLORS[i % RAINBOW_STAR_COLORS.length],
-        spriteIndex: i % RAINBOW_STAR_COLORS.length,
-        twinklePhase: i * 0.9,
-      });
-    }
-
+    this.initMicroDust(320, 240);
     this.rebuildTintedSprites(this.activeColor);
   }
 
-  private drawStarSprite(
-    ctx: CanvasRenderingContext2D,
-    coreColor: string,
-    glowColor: string
-  ): void {
-    const size = SPARKLE_SPRITE_SIZE;
-    const c = size / 2;
-    ctx.clearRect(0, 0, size, size);
+  /**
+   * Gambar 12–18 elips/guratan tipis tak beraturan yang diputar & digeser acak
+   * membentuk tekstur serat uap/kabut organik (bukan lingkaran polos).
+   */
+  private createWispySmokeSprite(variantSeed: number): HTMLCanvasElement {
+    const canvas = document.createElement('canvas');
+    canvas.width = SPRITE_SIZE;
+    canvas.height = SPRITE_SIZE;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return canvas;
 
-    const grad = ctx.createRadialGradient(c, c, 0, c, c, c);
-    grad.addColorStop(0, glowColor);
-    grad.addColorStop(0.55, glowColor.replace(/[\d.]+\)$/, '0.18)'));
-    grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, size, size);
+    const half = SPRITE_SIZE / 2;
+    // PRNG deterministik ringan per variasi agar setiap sprite unik dan seimbang
+    let s = (variantSeed + 1) * 9301 + 49297;
+    const rand = (): number => {
+      s = (s * 16807) % 2147483647;
+      return (s - 1) / 2147483646;
+    };
 
-    // Bintang 4 sudut montok ramah anak
-    const outer = c * 0.72;
-    const inner = c * 0.24;
-    ctx.fillStyle = coreColor;
-    ctx.beginPath();
-    for (let i = 0; i < 8; i++) {
-      const r = i % 2 === 0 ? outer : inner;
-      const angle = (i * Math.PI) / 4 - Math.PI / 2;
-      const x = c + Math.cos(angle) * r;
-      const y = c + Math.sin(angle) * r;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    const strokeCount = 12 + Math.floor(rand() * 7); // 12–18 guratan serat
+
+    for (let i = 0; i < strokeCount; i++) {
+      const offsetAngle = rand() * Math.PI * 2;
+      const offsetDist = rand() * (SPRITE_SIZE * 0.16);
+      const cx = half + Math.cos(offsetAngle) * offsetDist;
+      const cy = half + Math.sin(offsetAngle) * offsetDist;
+      const rot = rand() * Math.PI * 2;
+
+      // Guratan elips sangat pipih dan memanjang agar tampak berserat seperti asap/nebula
+      const rx = SPRITE_SIZE * (0.24 + rand() * 0.22);
+      const ry = SPRITE_SIZE * (0.045 + rand() * 0.065);
+      const alpha = 0.065 + rand() * 0.035; // sekitar ~0.08
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(rot);
+      ctx.scale(1, ry / rx);
+
+      const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, rx);
+      grad.addColorStop(0, `rgba(210, 235, 255, ${alpha})`);
+      grad.addColorStop(0.42, `rgba(195, 228, 255, ${alpha * 0.55})`);
+      grad.addColorStop(0.78, `rgba(165, 212, 255, ${alpha * 0.18})`);
+      grad.addColorStop(1, 'rgba(150, 200, 255, 0)');
+
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
-    ctx.closePath();
-    ctx.fill();
 
-    // Titik putih berkilau di tengah bintang
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-    ctx.beginPath();
-    ctx.arc(c, c, c * 0.16, 0, Math.PI * 2);
-    ctx.fill();
+    return canvas;
   }
 
   private rebuildTintedSprites(color: string): void {
     this.baseRgb = hexToRgb(color);
-    this.pastelTopRgb = mixWithWhite(this.baseRgb, 0.72);
-    this.pastelBottomRgb = mixWithWhite(this.baseRgb, 0.18);
+    // Padukan biru-putih es dengan sedikit aksen warna tombol (item.color)
+    this.accentRgb = mixRgb(ICE_WHITE_RGB, this.baseRgb, 0.42);
+    const tintCss = rgbCss(this.accentRgb, 1);
 
-    const puff = mixWithWhite(this.baseRgb, 0.55);
-    const half = SPRITE_SIZE / 2;
-    const tctx = this.tctx;
-
-    tctx.clearRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
-
-    const grad = tctx.createRadialGradient(half, half, 0, half, half, half);
-    grad.addColorStop(0, rgbCss(puff, 0.34));
-    grad.addColorStop(0.45, rgbCss(puff, 0.16));
-    grad.addColorStop(0.78, rgbCss(puff, 0.05));
-    grad.addColorStop(1, rgbCss(puff, 0));
-    tctx.fillStyle = grad;
-    tctx.fillRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
-
-    tctx.globalAlpha = 0.72;
-    tctx.drawImage(this.cloudSprite, 0, 0);
-    tctx.globalAlpha = 1;
+    for (let i = 0; i < WISPY_VARIANT_COUNT; i++) {
+      const target = this.tintedWispySprites[i];
+      const tctx = target.getContext('2d');
+      if (!tctx) continue;
+      tctx.clearRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
+      tctx.globalCompositeOperation = 'source-over';
+      tctx.drawImage(this.baseWispySprites[i], 0, 0);
+      tctx.globalCompositeOperation = 'source-atop';
+      tctx.fillStyle = tintCss;
+      tctx.fillRect(0, 0, SPRITE_SIZE, SPRITE_SIZE);
+      tctx.globalCompositeOperation = 'source-over';
+    }
 
     this.lastTintedColor = color;
   }
 
-  private spawnSparkles(
-    cx: number,
-    cy: number,
-    count: number,
-    radiusSpread: number,
-    upwardBias: number,
-    speedMin: number,
-    speedMax: number
-  ): void {
-    for (let i = 0; i < count; i++) {
-      if (this.sparkles.length >= MAX_SPARKLES) {
-        this.sparkles.shift();
-      }
+  private initMicroDust(cx: number, cy: number): void {
+    this.dusts = [];
+    for (let i = 0; i < MICRO_DUST_COUNT; i++) {
       const angle = Math.random() * Math.PI * 2;
-      const startR = radiusSpread * (0.45 + Math.random() * 0.65);
-      const speed = speedMin + Math.random() * (speedMax - speedMin);
-      this.sparkles.push({
-        x: cx + Math.cos(angle) * startR,
-        y: cy + Math.sin(angle) * startR,
-        vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed - upwardBias,
-        size: 14 + Math.random() * 14,
-        alpha: 0.95,
-        life: 0,
-        maxLife: 0.6 + Math.random() * 0.55,
-        rotation: Math.random() * Math.PI,
-        spin: (Math.random() - 0.5) * 4.5,
-        spriteIndex: Math.floor(Math.random() * this.starSprites.length),
+      const radius = 0.25 + Math.random() * 0.95;
+      const isIce = Math.random() < 0.72;
+      this.dusts.push({
+        x: cx + Math.cos(angle) * radius * 90,
+        y: cy + Math.sin(angle) * radius * 90,
+        vx: 0,
+        vy: 0,
+        orbitAngle: angle,
+        orbitRadius: radius,
+        orbitSpeed: (Math.random() < 0.5 ? -1 : 1) * (0.12 + Math.random() * 0.28),
+        size: 1 + Math.random() * 1.5, // 1–2.5 px
+        alpha: 0,
+        twinklePhase: Math.random() * Math.PI * 2,
+        twinkleSpeed: 1.5 + Math.random() * 2.5,
+        color: isIce ? '#F0F9FF' : '#BAE6FD',
       });
     }
   }
@@ -290,8 +238,8 @@ export class CloudParticleEngine {
   }
 
   /**
-   * Render teks ke offscreen dengan font rounded tebal untuk mengambil posisi
-   * partikel awan serta titik sudut kiri atas huruf untuk kilauan glossy.
+   * Render teks ke offscreen untuk sampling posisi serat awan nebula
+   * relatif terhadap pusat huruf (0, 0).
    */
   setTargetText(
     text: string,
@@ -321,7 +269,7 @@ export class CloudParticleEngine {
 
     const ctx = this.octx;
     ctx.clearRect(0, 0, w, h);
-    ctx.font = `700 ${fontSize}px ${ROUNDED_FONT_STACK}`;
+    ctx.font = `700 ${fontSize}px ${CLEAN_FONT_STACK}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#ffffff';
@@ -331,36 +279,14 @@ export class CloudParticleEngine {
     const data = img.data;
     const candidates: { x: number; y: number }[] = [];
 
-    let minY = h;
-    let bestTopLeftX = w / 2;
-    let foundTopBand = false;
-
     for (let y = 0; y < h; y += SAMPLE_STEP) {
       for (let x = 0; x < w; x += SAMPLE_STEP) {
         const a = data[(y * w + x) * 4 + 3];
         if (a > 128) {
           candidates.push({ x: x - w / 2, y: y - h / 2 });
-          if (y < minY) minY = y;
         }
       }
     }
-
-    // Cari posisi kiri-atas pada pita atas huruf untuk menempelkan 2 kilauan glossy
-    const topBandLimit = minY + fontSize * 0.24;
-    for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i];
-      const absY = c.y + h / 2;
-      if (absY >= minY + fontSize * 0.04 && absY <= topBandLimit) {
-        const absX = c.x + w / 2;
-        if (!foundTopBand || absX < bestTopLeftX) {
-          bestTopLeftX = absX;
-          foundTopBand = true;
-        }
-      }
-    }
-    this.highlightX = foundTopBand ? bestTopLeftX - w / 2 + fontSize * 0.06 : -fontSize * 0.16;
-    this.highlightY = minY < h ? minY - h / 2 + fontSize * 0.14 : -fontSize * 0.26;
-
     if (candidates.length === 0) {
       candidates.push({ x: 0, y: 0 });
     }
@@ -368,7 +294,7 @@ export class CloudParticleEngine {
     const targets: { x: number; y: number }[] = [];
     const need = Math.min(
       MAX_PARTICLES,
-      Math.max(MIN_PARTICLES, Math.floor(candidates.length * 0.68))
+      Math.max(MIN_PARTICLES, Math.floor(candidates.length * 0.7))
     );
     if (candidates.length >= need) {
       const stride = candidates.length / need;
@@ -381,20 +307,26 @@ export class CloudParticleEngine {
       }
     }
 
-    const originX = this.hasAnchorPos ? this.currentX : w / 2;
-    const originY = this.hasAnchorPos ? this.currentY : h / 2;
+    const originX = this.hasAnchorPos ? this.currentX : w * 0.68;
+    const originY = this.hasAnchorPos ? this.currentY : h * 0.36;
 
+    // Sesuaikan jumlah partikel asap berserat
     while (this.parts.length < targets.length) {
       this.parts.push({
-        x: originX + (Math.random() - 0.5) * fontSize * 2.2,
-        y: originY + (Math.random() - 0.5) * fontSize * 2.2,
+        x: originX + (Math.random() - 0.5) * fontSize * 2.8,
+        y: originY + (Math.random() - 0.5) * fontSize * 2.4,
         vx: 0,
         vy: 0,
         targetX: 0,
         targetY: 0,
-        size: 8 + Math.random() * 6,
+        size: 30 + Math.random() * 28,
         alpha: 0,
-        color,
+        baseAlpha: 0.42 + Math.random() * 0.28,
+        rotation: Math.random() * Math.PI * 2,
+        rotSpeed: (Math.random() < 0.5 ? -1 : 1) * (0.12 + Math.random() * 0.22),
+        spriteIndex: Math.floor(Math.random() * WISPY_VARIANT_COUNT),
+        isCoreAccent: false,
+        seed: Math.random() * 100,
       });
     }
     if (this.parts.length > targets.length) {
@@ -404,14 +336,27 @@ export class CloudParticleEngine {
     for (let i = 0; i < targets.length; i++) {
       const p = this.parts[i];
       const t = targets[i];
-      p.targetX = t.x + (Math.random() * 2 - 1) * TARGET_JITTER;
-      p.targetY = t.y + (Math.random() * 2 - 1) * TARGET_JITTER;
-      p.color = color;
-      p.size = 8 + Math.random() * 6;
+      // Bagian inti (~40%) diberi sentuhan aksen warna tombol, sisanya kabut putih-biru es
+      const isCore = i % 5 < 2;
+      const spread = isCore ? TARGET_JITTER * 0.7 : TARGET_JITTER * 1.9;
+      p.targetX = t.x + (Math.random() * 2 - 1) * spread;
+      p.targetY = t.y + (Math.random() * 2 - 1) * spread;
+      p.size = isCore ? 26 + Math.random() * 24 : 38 + Math.random() * 34;
+      p.baseAlpha = isCore ? 0.5 + Math.random() * 0.24 : 0.36 + Math.random() * 0.24;
+      p.isCoreAccent = isCore;
+      p.spriteIndex = i % WISPY_VARIANT_COUNT;
     }
 
-    // Sparkle sambutan saat huruf baru muncul
-    this.spawnSparkles(originX, originY, 10, fontSize * 0.48, 0.9, 1.0, 2.5);
+    // Reset micro-dust di sekitar huruf baru
+    for (let i = 0; i < this.dusts.length; i++) {
+      const d = this.dusts[i];
+      const dist = fontSize * (0.35 + d.orbitRadius * 0.85);
+      d.x = originX + Math.cos(d.orbitAngle) * dist;
+      d.y = originY + Math.sin(d.orbitAngle) * dist;
+      d.vx = 0;
+      d.vy = 0;
+      d.alpha = 0;
+    }
 
     this.phase = 'forming';
   }
@@ -421,7 +366,7 @@ export class CloudParticleEngine {
     const k = Math.max(0.2, Math.min(2, intensity));
 
     this.dissolveSpin =
-      (Math.random() < 0.5 ? -1 : 1) * (0.65 + Math.random() * 0.35) * k;
+      (Math.random() < 0.5 ? -1 : 1) * (0.32 + Math.random() * 0.22) * k;
 
     for (const p of this.parts) {
       const dx = p.x - this.currentX;
@@ -429,26 +374,30 @@ export class CloudParticleEngine {
       const len = Math.hypot(dx, dy) || 1;
       const nx = dx / len;
       const ny = dy / len;
-      const speed = 2 + Math.random() * 2.8;
-      p.vx += (nx * 0.65 + (Math.random() - 0.5) * 1.1) * speed * k;
-      p.vy += (ny * 0.35 - 1.25 - Math.random() * 0.8) * speed * k;
+      const speed = 1.6 + Math.random() * 2.8;
+      p.vx += (nx * 0.7 + (Math.random() - 0.5) * 1.1) * speed * k;
+      p.vy += (ny * 0.45 - 0.9 - Math.random() * 0.7) * speed * k;
+      p.rotSpeed *= 1.8;
     }
 
-    this.spawnSparkles(
-      this.currentX,
-      this.currentY,
-      20,
-      this.baseFontSize * 0.38,
-      2.2,
-      1.8,
-      4.2
-    );
+    // Sebarkan 52 partikel micro-dust ke udara saat dikibas
+    for (const d of this.dusts) {
+      const dx = d.x - this.currentX;
+      const dy = d.y - this.currentY;
+      const len = Math.hypot(dx, dy) || 1;
+      const speed = 1.8 + Math.random() * 3.6;
+      d.vx = ((dx / len) * 0.75 + (Math.random() - 0.5) * 0.9) * speed * k;
+      d.vy = ((dy / len) * 0.55 - 1.15 - Math.random() * 0.8) * speed * k;
+    }
 
     this.phase = 'dissolving';
   }
 
-  /** Gambar huruf gaya Bubble Cloud 3D dengan gradient vertikal, stroke putih, glow, & 2 kilauan glossy. */
-  private drawBubbleCloudLetter(
+  /**
+   * Gambar teks huruf/angka dengan gaya Cinematic Glow:
+   * putih semi-transparan dengan 2 lapis shadowBlur (biru es + aksen item.color).
+   */
+  private drawCinematicGlowLetter(
     ctx: CanvasRenderingContext2D,
     centerX: number,
     centerY: number,
@@ -457,68 +406,35 @@ export class CloudParticleEngine {
     alpha: number
   ): void {
     const fs = this.baseFontSize;
-    const strokeW = Math.max(8, fs * 0.095);
+    const clampedAlpha = Math.max(0, Math.min(1, alpha));
+    const volGlow = this.smoothVolume * 26 + this.pulse * 8;
 
     ctx.save();
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
     ctx.translate(centerX, centerY);
-    if (rotation !== 0) {
-      ctx.rotate(rotation);
-    }
-    if (scale !== 1) {
-      ctx.scale(scale, scale);
-    }
+    if (rotation !== 0) ctx.rotate(rotation);
+    if (scale !== 1) ctx.scale(scale, scale);
 
-    ctx.font = `700 ${fs}px ${ROUNDED_FONT_STACK}`;
+    ctx.font = `700 ${fs}px ${CLEAN_FONT_STACK}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.lineJoin = 'round';
-    ctx.miterLimit = 2;
 
-    // 1. Stroke putih tebal lembut + pendaran warna item.color agar menonjol seperti permen/balon awan
-    ctx.shadowColor = this.activeColor;
-    ctx.shadowBlur = 22 + this.smoothVolume * 30 + this.pulse * 8;
+    // Lapisan glow 1: halo biru es lembut yang luas (menyatu dengan kabut nebula)
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = clampedAlpha * 0.9;
+    ctx.shadowColor = rgbCss(ICE_BLUE_RGB, 0.92);
+    ctx.shadowBlur = 34 + volGlow;
     ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = Math.max(4, fs * 0.025);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
-    ctx.lineWidth = strokeW;
-    ctx.strokeText(this.activeText, 0, 0);
-
-    // 2. Isi huruf dengan linear gradient vertikal ceria (atas putih terang -> bawah pastel item.color)
-    ctx.shadowColor = 'transparent';
-    ctx.shadowBlur = 0;
     ctx.shadowOffsetY = 0;
-    const gradH = fs * 0.48;
-    const fillGrad = ctx.createLinearGradient(0, -gradH, 0, gradH);
-    fillGrad.addColorStop(0, '#FFFFFF');
-    fillGrad.addColorStop(0.32, rgbCss(this.pastelTopRgb, 1));
-    fillGrad.addColorStop(0.76, rgbCss(this.pastelBottomRgb, 1));
-    fillGrad.addColorStop(1, rgbCss(this.baseRgb, 0.95));
-    ctx.fillStyle = fillGrad;
+    ctx.fillStyle = 'rgba(215, 240, 255, 0.55)';
     ctx.fillText(this.activeText, 0, 0);
 
-    // 3. Dua kilauan cahaya (glossy highlight) oval putih transparan di sudut kiri atas huruf
-    const hx = this.highlightX;
-    const hy = this.highlightY;
-
-    ctx.save();
-    ctx.translate(hx, hy);
-    ctx.rotate(-0.55);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.82)';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, fs * 0.095, fs * 0.042, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
-    ctx.save();
-    ctx.translate(hx - fs * 0.045, hy + fs * 0.095);
-    ctx.rotate(-0.35);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, fs * 0.036, fs * 0.022, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
+    // Lapisan glow 2: pendaran inti berwarna item.color + teks putih semi-transparan (0.9)
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = clampedAlpha;
+    ctx.shadowColor = this.activeColor;
+    ctx.shadowBlur = 14 + this.smoothVolume * 18;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.fillText(this.activeText, 0, 0);
 
     ctx.restore();
   }
@@ -535,7 +451,6 @@ export class CloudParticleEngine {
     this.timeMs += dt * 1000;
     const tSec = this.timeMs * 0.001;
 
-    // Target posisi anchor di koordinat canvas
     const targetAnchorX = anchor.detected ? anchor.x * width : width * 0.68;
     const targetAnchorY = anchor.detected ? anchor.y * height : height * 0.36;
 
@@ -544,7 +459,6 @@ export class CloudParticleEngine {
       this.currentY = targetAnchorY;
       this.hasAnchorPos = true;
     } else if (this.phase !== 'dissolving') {
-      // Smoothing mengikuti wajah anak seperti balon udara lembut
       this.currentX += (targetAnchorX - this.currentX) * ANCHOR_LERP;
       this.currentY += (targetAnchorY - this.currentY) * ANCHOR_LERP;
     }
@@ -555,38 +469,17 @@ export class CloudParticleEngine {
     const targetPulse = isSpeaking || clampedVol > 0.08 ? 1 : 0;
     this.pulse += (targetPulse - this.pulse) * Math.min(1, dt * 6);
 
-    const hasSparkles = this.sparkles.length > 0;
-    if (this.phase === 'idle' && !hasSparkles) return;
+    if (this.phase === 'idle') return;
 
-    // Selalu mengambang lembut naik-turun dan sedikit miring kiri-kanan meski sedang diam
-    const bobOffsetY = Math.sin(this.timeMs * 0.003) * 11;
-    const idleTilt = Math.sin(this.timeMs * 0.002) * 0.08;
-    const breathScale = 1 + Math.sin(this.timeMs * 0.0025) * 0.032;
-    const audioScale = 1 + this.smoothVolume * 0.35;
+    // Gerakan mengambang lembut seperti kabut di udara
+    const bobOffsetY = Math.sin(this.timeMs * 0.0028) * 10;
+    const idleTilt = Math.sin(this.timeMs * 0.0017) * 0.05;
+    const breathScale = 1 + Math.sin(this.timeMs * 0.0022) * 0.025;
+    const audioScale = 1 + this.smoothVolume * 0.3;
     const totalScale = breathScale * audioScale;
 
     const drawCenterX = this.currentX;
     const drawCenterY = this.currentY + bobOffsetY;
-
-    // Semburkan bintang/sparkle ekstra saat anak bersuara (volume > 0.08)
-    if (this.sparkleCooldown > 0) this.sparkleCooldown -= dt;
-    if (
-      (this.phase === 'holding' || this.phase === 'forming') &&
-      (isSpeaking || clampedVol > 0.08) &&
-      this.sparkleCooldown <= 0
-    ) {
-      const burstCount = clampedVol > 0.24 ? 3 : 2;
-      this.spawnSparkles(
-        drawCenterX,
-        drawCenterY,
-        burstCount,
-        this.baseFontSize * 0.44 * totalScale,
-        1.0,
-        1.3,
-        3.2 + this.smoothVolume * 1.8
-      );
-      this.sparkleCooldown = 0.09;
-    }
 
     // Update fase & opacity inti huruf
     if (this.phase === 'forming') {
@@ -598,81 +491,81 @@ export class CloudParticleEngine {
         sum += Math.hypot(tx - p.x, ty - p.y);
       }
       const avgDist = sum / Math.max(1, this.parts.length);
-      const progress = Math.max(0, Math.min(1, 1 - (avgDist - 12) / 90));
-      const targetCore = progress * 0.94;
-      this.coreAlpha += (targetCore - this.coreAlpha) * Math.min(1, dt * 5.5);
+      const progress = Math.max(0, Math.min(1, 1 - (avgDist - 14) / 96));
+      const targetCore = progress * 0.88;
+      this.coreAlpha += (targetCore - this.coreAlpha) * Math.min(1, dt * 5);
 
-      if (avgDist < 14) {
+      if (avgDist < 16) {
         this.phase = 'holding';
       }
     } else if (this.phase === 'holding') {
-      const targetCore = Math.min(1, 0.92 + this.smoothVolume * 0.08);
-      this.coreAlpha += (targetCore - this.coreAlpha) * Math.min(1, dt * 5);
+      const targetCore = Math.min(1, 0.88 + this.smoothVolume * 0.12);
+      this.coreAlpha += (targetCore - this.coreAlpha) * Math.min(1, dt * 4.5);
     } else if (this.phase === 'dissolving') {
       this.dissolveAngle += this.dissolveSpin * dt;
-      this.coreAlpha -= dt * 2.4;
+      this.coreAlpha -= dt * 2.1;
       if (this.coreAlpha < 0) this.coreAlpha = 0;
     }
 
-    // --- LAPISAN 1: PARTIKEL AWAN LEMBUT DI SEKITAR GARIS HURUF ---
-    if (this.parts.length > 0 && this.phase !== 'idle') {
+    // --- LAPISAN 1: ASAP BERSERAT / WISPY NEBULA (globalCompositeOperation = 'screen') ---
+    if (this.parts.length > 0) {
       ctx.save();
-      ctx.globalCompositeOperation = 'source-over';
-      const sprite = this.tintedSprite;
+      ctx.globalCompositeOperation = 'screen';
 
       for (let i = 0; i < this.parts.length; i++) {
         const p = this.parts[i];
-        const seed = i * 1.73;
+        p.rotation += p.rotSpeed * dt;
 
         if (this.phase === 'forming' || this.phase === 'holding') {
-          const wobbleAmp = this.phase === 'holding' ? 1.8 : 0.9;
-          const wx = Math.sin(tSec * 1.5 + seed) * wobbleAmp;
-          const wy = Math.cos(tSec * 1.2 + seed * 1.2) * wobbleAmp;
+          const driftAmp = p.isCoreAccent ? 2.6 : 5.5;
+          const wx = Math.sin(tSec * 1.15 + p.seed) * driftAmp;
+          const wy = Math.cos(tSec * 0.92 + p.seed * 1.27) * driftAmp;
 
           const tx = drawCenterX + p.targetX * totalScale + wx;
           const ty = drawCenterY + p.targetY * totalScale + wy;
           const dx = tx - p.x;
           const dy = ty - p.y;
-          const stiffness = this.phase === 'forming' ? 0.1 : 0.16;
+          const stiffness = this.phase === 'forming' ? 0.085 : 0.12;
 
           p.vx += dx * stiffness * dt * 12;
           p.vy += dy * stiffness * dt * 12;
-          p.vx *= 0.84;
-          p.vy *= 0.84;
+          p.vx *= 0.85;
+          p.vy *= 0.85;
 
           if (isSpeaking || this.smoothVolume > 0.08) {
-            const kick = 0.3 + this.smoothVolume * 0.65;
-            p.vx += (Math.random() - 0.5) * kick;
-            p.vy += (Math.random() - 0.5) * kick;
+            const swell = 0.25 + this.smoothVolume * 0.6;
+            p.vx += (Math.random() - 0.5) * swell;
+            p.vy += (Math.random() - 0.5) * swell;
           }
 
           p.x += p.vx;
           p.y += p.vy;
 
-          const baseAuraAlpha = 0.2 + ((i * 29) % 16) * 0.01;
-          const shimmer = 0.03 * Math.sin(tSec * 2.2 + seed);
-          const speakBoost = this.smoothVolume * 0.14;
+          const shimmer = 0.08 * Math.sin(tSec * 1.7 + p.seed);
+          const speakBoost = this.smoothVolume * 0.2;
           const targetAlpha = Math.max(
-            0.18,
-            Math.min(0.42, baseAuraAlpha + shimmer + speakBoost)
+            0.22,
+            Math.min(0.85, p.baseAlpha + shimmer + speakBoost)
           );
-          p.alpha += (targetAlpha - p.alpha) * Math.min(1, dt * 4.5);
+          p.alpha += (targetAlpha - p.alpha) * Math.min(1, dt * 4);
         } else if (this.phase === 'dissolving') {
-          p.vx += Math.sin(tSec * 2.8 + seed) * 0.045;
-          p.vy -= 0.07;
-          p.vx *= 0.985;
-          p.vy *= 0.985;
+          p.vx += Math.sin(tSec * 2.1 + p.seed) * 0.035;
+          p.vy -= 0.045;
+          p.vx *= 0.988;
+          p.vy *= 0.988;
           p.x += p.vx;
           p.y += p.vy;
-          p.alpha -= dt * 0.8;
+          p.alpha -= dt * 0.58;
           if (p.alpha < 0) p.alpha = 0;
         }
 
         if (p.alpha <= 0.01) continue;
 
         const sizePulse =
-          1 + 0.05 * Math.sin(tSec * 2 + seed) + this.smoothVolume * 0.22;
-        const drawSize = p.size * 2 * sizePulse;
+          1 +
+          0.08 * Math.sin(tSec * 1.4 + p.seed) +
+          this.smoothVolume * 0.26;
+        const drawSize = p.size * 1.95 * sizePulse;
         const half = drawSize / 2;
 
         if (
@@ -684,91 +577,84 @@ export class CloudParticleEngine {
           continue;
         }
 
+        const sprite = p.isCoreAccent
+          ? this.tintedWispySprites[p.spriteIndex]
+          : this.baseWispySprites[p.spriteIndex];
+
+        ctx.save();
         ctx.globalAlpha = Math.max(0, Math.min(1, p.alpha));
-        ctx.drawImage(sprite, p.x - half, p.y - half, drawSize, drawSize);
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.drawImage(sprite, -half, -half, drawSize, drawSize);
+        ctx.restore();
       }
 
       ctx.restore();
     }
 
-    // --- LAPISAN 2: HURUF BUBBLE CLOUD 3D ---
+    // --- LAPISAN 2: HURUF/ANGKA CINEMATIC GLOW ---
     if (this.coreAlpha > 0.01 && this.activeText) {
-      const dissolveShrink =
-        this.phase === 'dissolving' ? 0.9 + this.coreAlpha * 0.12 : 1;
-      const rotation = idleTilt + this.dissolveAngle;
-      this.drawBubbleCloudLetter(
+      const dissolveScale =
+        this.phase === 'dissolving' ? 0.94 + this.coreAlpha * 0.08 : 1;
+      this.drawCinematicGlowLetter(
         ctx,
         drawCenterX,
         drawCenterY,
-        rotation,
-        totalScale * dissolveShrink,
+        idleTilt + this.dissolveAngle,
+        totalScale * dissolveScale,
         this.coreAlpha
       );
     }
 
-    // --- LAPISAN 3: 10 BINTANG/SPARKLE WARNA-WARNI MENGORBIT PELAN ---
-    if (this.phase !== 'idle' && this.coreAlpha > 0.05) {
-      const orbitVisibility = Math.max(0, Math.min(1, this.coreAlpha * 1.1));
+    // --- LAPISAN 3: MICRO-DUST (40–60 debu cahaya kecil 1–2.5 px) ---
+    if (this.dusts.length > 0) {
       ctx.save();
-      ctx.globalCompositeOperation = 'source-over';
-      for (let i = 0; i < this.orbitStars.length; i++) {
-        const star = this.orbitStars[i];
-        star.angle += star.speed * dt;
-        const radius =
-          this.baseFontSize *
-          star.radiusRatio *
-          totalScale *
-          (1 + this.smoothVolume * 0.22);
-        const sx = drawCenterX + Math.cos(star.angle) * radius;
-        const sy =
-          drawCenterY +
-          Math.sin(star.angle) * radius * 0.78 +
-          Math.sin(tSec * 2.2 + star.bobPhase) * 6;
-        const twinkle = 0.65 + 0.35 * Math.sin(tSec * 3.4 + star.twinklePhase);
-        const starSize = star.size * twinkle * (1 + this.smoothVolume * 0.3);
-        const half = starSize / 2;
+      ctx.globalCompositeOperation = 'screen';
 
-        const sprite = this.starSprites[star.spriteIndex];
-        ctx.save();
-        ctx.globalAlpha = orbitVisibility * (0.68 + 0.3 * twinkle);
-        ctx.translate(sx, sy);
-        ctx.rotate(tSec * 0.9 * (i % 2 === 0 ? 1 : -1));
-        ctx.drawImage(sprite, -half, -half, starSize, starSize);
-        ctx.restore();
-      }
-      ctx.restore();
-    }
+      for (let i = 0; i < this.dusts.length; i++) {
+        const d = this.dusts[i];
+        d.twinklePhase += d.twinkleSpeed * dt;
 
-    // --- LAPISAN 4: PARTIKEL SPARKLE MEMANCAR (SUARA / DISSOLVE) ---
-    if (this.sparkles.length > 0) {
-      ctx.save();
-      ctx.globalCompositeOperation = 'source-over';
-      for (let i = this.sparkles.length - 1; i >= 0; i--) {
-        const s = this.sparkles[i];
-        s.life += dt;
-        if (s.life >= s.maxLife) {
-          this.sparkles.splice(i, 1);
-          continue;
+        if (this.phase === 'forming' || this.phase === 'holding') {
+          d.orbitAngle += d.orbitSpeed * dt;
+          const baseRadius = this.baseFontSize * (0.4 + d.orbitRadius * 0.72) * totalScale;
+          const tx = drawCenterX + Math.cos(d.orbitAngle) * baseRadius;
+          const ty =
+            drawCenterY +
+            Math.sin(d.orbitAngle) * baseRadius * 0.82 +
+            Math.sin(tSec * 1.6 + d.twinklePhase) * 6;
+
+          d.vx += (tx - d.x) * 0.04;
+          d.vy += (ty - d.y) * 0.04;
+          d.vx *= 0.86;
+          d.vy *= 0.86;
+          d.x += d.vx;
+          d.y += d.vy;
+
+          const twinkle = 0.38 + 0.54 * (0.5 + 0.5 * Math.sin(d.twinklePhase));
+          const targetAlpha = twinkle * (0.75 + this.smoothVolume * 0.35);
+          d.alpha += (targetAlpha - d.alpha) * Math.min(1, dt * 4);
+        } else if (this.phase === 'dissolving') {
+          d.vx += Math.sin(tSec * 3.0 + d.twinklePhase) * 0.03;
+          d.vy -= 0.035;
+          d.vx *= 0.99;
+          d.vy *= 0.99;
+          d.x += d.vx;
+          d.y += d.vy;
+          d.alpha -= dt * 0.52;
+          if (d.alpha < 0) d.alpha = 0;
         }
-        s.x += s.vx;
-        s.y += s.vy;
-        s.vx *= 0.97;
-        s.vy -= 0.03;
-        s.rotation += s.spin * dt;
-        const progress = s.life / s.maxLife;
-        s.alpha = Math.max(0, (1 - progress) * 0.95);
 
-        const starSprite = this.starSprites[s.spriteIndex];
-        const curSize = s.size * (0.65 + (1 - progress) * 0.55);
-        const half = curSize / 2;
+        if (d.alpha <= 0.02) continue;
 
-        ctx.save();
-        ctx.globalAlpha = s.alpha;
-        ctx.translate(s.x, s.y);
-        ctx.rotate(s.rotation);
-        ctx.drawImage(starSprite, -half, -half, curSize, curSize);
-        ctx.restore();
+        const r = d.size * 0.5 * (1 + this.smoothVolume * 0.28);
+        ctx.globalAlpha = Math.max(0, Math.min(1, d.alpha));
+        ctx.fillStyle = d.color;
+        ctx.beginPath();
+        ctx.arc(d.x, d.y, r, 0, Math.PI * 2);
+        ctx.fill();
       }
+
       ctx.restore();
     }
 
@@ -778,7 +664,15 @@ export class CloudParticleEngine {
       if (!anyVisible) {
         for (let i = 0; i < this.parts.length; i++) {
           const p = this.parts[i];
-          if (p.alpha > 0.02 && p.y > -60 && p.y < height + 60) {
+          if (p.alpha > 0.02 && p.y > -80 && p.y < height + 80) {
+            anyVisible = true;
+            break;
+          }
+        }
+      }
+      if (!anyVisible) {
+        for (let i = 0; i < this.dusts.length; i++) {
+          if (this.dusts[i].alpha > 0.02) {
             anyVisible = true;
             break;
           }
